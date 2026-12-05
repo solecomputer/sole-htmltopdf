@@ -1,5 +1,23 @@
 use super::{Edges, Length, PageSize};
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceDpi(NonZeroU32);
+
+impl DeviceDpi {
+    #[must_use = "zero device DPI must be reported"]
+    pub fn try_new(value: u32) -> Result<Self, super::Error> {
+        NonZeroU32::new(value)
+            .map(Self)
+            .ok_or(super::Error::InvalidDeviceDpi { value })
+    }
+
+    #[must_use]
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -14,6 +32,41 @@ pub enum InputRef {
 pub enum StylesheetRef {
     Inline { bytes: Vec<u8>, origin: String },
     Path(PathBuf),
+}
+
+#[derive(Debug)]
+pub(crate) struct AuthorSheet {
+    pub(crate) origin: String,
+    pub(crate) text: String,
+    pub(crate) base: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub(crate) struct UserSheet {
+    pub(crate) origin: String,
+    pub(crate) text: String,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SuppliedStylesheets {
+    pub(crate) author: Vec<AuthorSheet>,
+    pub(crate) user: Option<UserSheet>,
+}
+
+#[derive(Debug)]
+pub(crate) struct BorrowedSuppliedStylesheets<'a> {
+    pub(crate) author: &'a [AuthorSheet],
+    pub(crate) user: Option<&'a UserSheet>,
+}
+
+impl SuppliedStylesheets {
+    #[must_use]
+    pub(crate) fn borrowed(&self) -> BorrowedSuppliedStylesheets<'_> {
+        BorrowedSuppliedStylesheets {
+            author: &self.author,
+            user: self.user.as_ref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,13 +157,21 @@ pub struct RenderOptions {
 
     pub zoom: Zoom,
 
+    pub device_dpi: Option<DeviceDpi>,
+
     pub colours: super::Colours,
+
+    pub output_colours: OutputColours,
+
+    pub external_links: ExternalLinks,
 
     pub medium: super::Medium,
 
     pub images: super::Images,
 
     pub author_stylesheets: Vec<StylesheetRef>,
+
+    pub user_stylesheet: Option<StylesheetRef>,
 
     pub asset_root: Option<PathBuf>,
 
@@ -123,6 +184,24 @@ pub struct RenderOptions {
     pub furniture_facts: super::DocumentFacts,
 
     pub furniture_bindings: Vec<(String, String)>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExternalLinks {
+    #[default]
+    Enabled,
+
+    Disabled,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutputColours {
+    #[default]
+    Original,
+
+    Grayscale,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -149,6 +228,37 @@ pub enum Medium {
 pub(crate) enum Evaluated {
     Print,
     Screen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MediaResolution {
+    Unsupported,
+    NativeInfinite,
+    Device { dpi: DeviceDpi, zoom: Zoom },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MediaEnvironment {
+    pub(crate) medium: Evaluated,
+    pub(crate) resolution: MediaResolution,
+}
+
+impl MediaEnvironment {
+    #[must_use]
+    pub(crate) fn unzoomed(self) -> Self {
+        let resolution = match self.resolution {
+            MediaResolution::Unsupported => MediaResolution::Unsupported,
+            MediaResolution::NativeInfinite => MediaResolution::NativeInfinite,
+            MediaResolution::Device { dpi, zoom: _ } => MediaResolution::Device {
+                dpi,
+                zoom: Zoom::NONE,
+            },
+        };
+        Self {
+            medium: self.medium,
+            resolution,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -187,10 +297,13 @@ impl RenderOptions {
             title: None,
             encoding: None,
             colours: Colours::On,
+            output_colours: OutputColours::Original,
+            external_links: ExternalLinks::Enabled,
 
             medium: Medium::Default,
             images: Images::On,
             author_stylesheets: Vec::new(),
+            user_stylesheet: None,
             asset_root: None,
             furniture: super::Furniture::default(),
             header_html: None,
@@ -199,6 +312,7 @@ impl RenderOptions {
             furniture_bindings: Vec::new(),
             mode: super::RenderMode::Modern,
             zoom: Zoom::NONE,
+            device_dpi: None,
         }
     }
 
@@ -326,6 +440,13 @@ impl RenderOptions {
     }
 }
 
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DocumentContext<'a> {
+    File(&'a Path),
+    Inline,
+}
+
 pub trait RenderHost {
     fn read_file(
         &self,
@@ -333,6 +454,21 @@ pub trait RenderHost {
         max_bytes: usize,
         requester: Requester,
     ) -> Result<Vec<u8>, HostError>;
+
+    #[must_use = "primary input failures must be classified"]
+    fn read_primary_document(&self, path: &Path, max_bytes: usize) -> Result<Vec<u8>, HostError> {
+        self.read_file(path, max_bytes, Requester::Caller)
+    }
+
+    #[must_use = "resource failures must remain visible"]
+    fn read_document_resource(
+        &self,
+        path: &Path,
+        max_bytes: usize,
+        _context: DocumentContext<'_>,
+    ) -> Result<Vec<u8>, HostError> {
+        self.read_file(path, max_bytes, Requester::Document)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -349,6 +485,9 @@ pub enum HostError {
 
     #[error("document resource is outside the permitted root {root}: {path}")]
     OutsideRoot { path: String, root: String },
+
+    #[error("document scope could not be verified for {path}: {detail}")]
+    UnverifiableScope { path: String, detail: String },
 
     #[error("unreadable: {path}: {detail}")]
     Unreadable { path: String, detail: String },

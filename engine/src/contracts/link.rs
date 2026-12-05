@@ -15,10 +15,6 @@ impl LinkTarget {
     ) -> Option<Self> {
         match policy {
             LinkPolicy::External => {}
-            LinkPolicy::ProfileUnavailable => {
-                refusals.profile_unavailable = refusals.profile_unavailable.saturating_add(1);
-                return None;
-            }
             LinkPolicy::FurnitureUnavailable => {
                 refusals.furniture_unavailable = refusals.furniture_unavailable.saturating_add(1);
                 return None;
@@ -71,8 +67,6 @@ impl LinkTarget {
 pub(crate) enum LinkPolicy {
     External,
 
-    ProfileUnavailable,
-
     FurnitureUnavailable,
 }
 
@@ -84,7 +78,6 @@ pub(crate) struct LinkRefusals {
     disallowed_scheme: usize,
     malformed: usize,
     oversized: usize,
-    profile_unavailable: usize,
     furniture_unavailable: usize,
 }
 
@@ -98,9 +91,6 @@ impl LinkRefusals {
             .saturating_add(other.disallowed_scheme);
         self.malformed = self.malformed.saturating_add(other.malformed);
         self.oversized = self.oversized.saturating_add(other.oversized);
-        self.profile_unavailable = self
-            .profile_unavailable
-            .saturating_add(other.profile_unavailable);
         self.furniture_unavailable = self
             .furniture_unavailable
             .saturating_add(other.furniture_unavailable);
@@ -114,7 +104,8 @@ impl LinkRefusals {
             disallowed_scheme: self.disallowed_scheme,
             malformed: self.malformed,
             oversized: self.oversized,
-            profile_unavailable: self.profile_unavailable,
+
+            profile_unavailable: 0,
             furniture_unavailable: self.furniture_unavailable,
         };
         (self != Self::default()).then_some(warning)

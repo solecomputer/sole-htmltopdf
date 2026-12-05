@@ -20,6 +20,19 @@ impl std::fmt::Display for Axis {
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("in input #{occurrence} ({origin}): {inner}")]
+    Document {
+        occurrence: std::num::NonZeroUsize,
+        origin: String,
+        inner: Box<Error>,
+    },
+
+    #[error("no ordinary document could be read ({} attempted): {}", causes.len(), causes.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    AllDocumentsFailed { causes: Vec<Error> },
+
+    #[error("device DPI must be a positive integer, got {value}")]
+    InvalidDeviceDpi { value: u32 },
+
     #[error("no input given")]
     NoInput,
 
@@ -52,6 +65,9 @@ pub enum Error {
 
     #[error("document produced no pages")]
     NoPages,
+
+    #[error("completed page does not belong to its document's checked range")]
+    InvalidPageSpan,
 
     #[error("flow unit ends at {next}pt, above its predecessor's bottom at {previous}pt")]
     FlowOutOfOrder { previous: f32, next: f32 },

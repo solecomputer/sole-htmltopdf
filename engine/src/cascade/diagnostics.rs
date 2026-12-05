@@ -16,6 +16,10 @@ pub(super) struct Diagnostics {
     pub(super) out_of_range: Sampled,
 
     pub(super) html_attributes: Sampled,
+
+    pub(super) presentation: Sampled,
+
+    list_markers: usize,
 }
 
 pub(super) const UNIMPLEMENTED_ATTRIBUTES: &[&str] = &[
@@ -31,9 +35,65 @@ pub(super) const UNIMPLEMENTED_ATTRIBUTES: &[&str] = &[
     "nowrap",
     "width",
     "height",
+    "color",
+    "size",
+    "face",
+    "noshade",
 ];
 
+pub(super) const UNDRAWN_ELEMENTS: &[(&str, &str)] = &[
+    ("pre", "preserved white space"),
+    ("listing", "preserved white space"),
+    ("xmp", "preserved white space"),
+    ("plaintext", "preserved white space"),
+    ("textarea", "a form control"),
+    ("s", "line-through"),
+    ("strike", "line-through"),
+    ("del", "line-through"),
+    ("u", "underline"),
+    ("ins", "underline"),
+    ("sup", "superscript"),
+    ("sub", "subscript"),
+    ("q", "quotation marks"),
+    ("input", "a form control"),
+    ("select", "a form control"),
+    ("button", "a form control"),
+    ("progress", "a progress indicator"),
+    ("meter", "a gauge"),
+    ("svg", "graphics"),
+    ("math", "mathematics"),
+    ("canvas", "graphics"),
+    ("video", "video"),
+    ("iframe", "embedded content"),
+    ("object", "embedded content"),
+    ("embed", "embedded content"),
+    ("center", "centred content"),
+    ("small", "smaller text"),
+    ("big", "larger text"),
+    ("mark", "highlighted text"),
+    ("fieldset", "a frame around a group"),
+];
+
+pub(super) fn undrawn_meaning(tag: &str, input_type: Option<&str>) -> Option<&'static str> {
+    if tag == "input" && input_type.is_some_and(|kind| kind.eq_ignore_ascii_case("hidden")) {
+        return None;
+    }
+    UNDRAWN_ELEMENTS
+        .iter()
+        .find(|(name, _)| *name == tag)
+        .map(|(_, meaning)| *meaning)
+}
+
 impl Diagnostics {
+    pub(super) fn record_list_item(&mut self, state: super::SpecifiedDisplay) {
+        match state {
+            super::SpecifiedDisplay::UnsupportedListItem => {
+                self.list_markers = self.list_markers.saturating_add(1);
+            }
+            super::SpecifiedDisplay::Hidden | super::SpecifiedDisplay::Visible => {}
+        }
+    }
+
     pub(super) fn absorb(&mut self, parsed: &css::Parsed) {
         self.unsupported.merge(&parsed.unsupported);
         self.malformed.merge(&parsed.malformed);
@@ -91,6 +151,12 @@ impl Diagnostics {
                 examples: self.page_selectors.samples,
             });
         }
+        if !self.presentation.is_empty() {
+            warnings.push(Warning::ElementPresentationNotImplemented {
+                count: self.presentation.total,
+                examples: self.presentation.samples,
+            });
+        }
         if !self.out_of_range.is_empty() {
             warnings.push(Warning::CssValueOutOfRange {
                 count: self.out_of_range.total,
@@ -101,6 +167,11 @@ impl Diagnostics {
             warnings.push(Warning::HtmlAttributesNotImplemented {
                 count: self.html_attributes.total,
                 examples: self.html_attributes.samples,
+            });
+        }
+        if self.list_markers != 0 {
+            warnings.push(Warning::ListMarkersNotImplemented {
+                count: self.list_markers,
             });
         }
         warnings

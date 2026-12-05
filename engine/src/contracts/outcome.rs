@@ -21,6 +21,17 @@ impl PdfBytes {
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Warning {
+    #[error("in input #{occurrence}: {inner}")]
+    Document {
+        occurrence: std::num::NonZeroUsize,
+        inner: Box<Warning>,
+    },
+
+    #[error(
+        "the explicit device DPI request was ignored: this legacy profile does not evaluate resolution queries; use modern mode for intended-device styling"
+    )]
+    DeviceResolutionIgnoredInLegacy,
+
     #[error(
         "{count} authored font source(s) were refused (for example: {}); the document kept its visible fallback",
         examples.join(", ")
@@ -104,7 +115,7 @@ pub enum Warning {
     },
 
     #[error(
-        "the {band} band's HTML declares {kind} ({count}), which this version \
+        "the {band} band's HTML has {kind} ({count}), which this version \
          does not draw in a margin: the text was drawn and the rest was not"
     )]
     FurnitureInkNotDrawn {
@@ -204,6 +215,11 @@ pub enum Warning {
     ImageColourProfileIgnored { count: usize },
 
     #[error(
+        "{count} RGB image(s) were left in colour by partial grayscale; use grayscale image sources or --no-images"
+    )]
+    GrayscaleImagesUnchanged { count: usize },
+
+    #[error(
         "{count} line(s) taller than the page had empty leading trimmed to \
          fit ({points}pt in total). No content was lost: the text they carry \
          is drawn, and only space with nothing in it was removed"
@@ -222,6 +238,11 @@ pub enum Warning {
         examples.join(", ")
     )]
     HtmlAttributesNotImplemented { count: usize, examples: Vec<String> },
+
+    #[error(
+        "list-item markers (bullets and numbering) are not implemented for {count} element(s); display:list-item is treated as display:block"
+    )]
+    ListMarkersNotImplemented { count: usize },
 
     #[error(
         "{count} character(s) could not be represented in the document's \
@@ -247,6 +268,7 @@ pub enum Warning {
         disallowed_scheme: usize,
         malformed: usize,
         oversized: usize,
+
         profile_unavailable: usize,
         furniture_unavailable: usize,
     },
@@ -271,11 +293,19 @@ pub enum Warning {
     CssNotImplemented { count: usize, examples: Vec<String> },
 
     #[error(
-        "{count} CSS declaration(s) were applied as something else (for \
-         example: {}). The page differs from what was written.",
+        "{count} CSS declaration(s) ask for something this version draws \
+         differently (for example: {}). Wherever they apply, the page differs \
+         from what was written.",
         examples.join(", ")
     )]
     CssTranslated { count: usize, examples: Vec<String> },
+
+    #[error(
+        "{count} element(s) are not drawn the way the markup means them (for \
+         example: {}). The page differs from what the markup says.",
+        examples.join(", ")
+    )]
+    ElementPresentationNotImplemented { count: usize, examples: Vec<String> },
 
     #[error("{count} malformed CSS declaration(s) could not be parsed and were skipped")]
     CssMalformed { count: usize },

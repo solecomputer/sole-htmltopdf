@@ -1,11 +1,23 @@
 use super::{Declared, Node, css};
 
-pub(super) const fn tier(origin: css::Origin, important: bool) -> u8 {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tier {
+    UserAgentNormal,
+    UserNormal,
+    AuthorNormal,
+    AuthorImportant,
+    UserImportant,
+    UserAgentImportant,
+}
+
+const fn tier(origin: css::Origin, important: bool) -> Tier {
     match (origin, important) {
-        (css::Origin::UserAgent, false) => 0,
-        (css::Origin::Author, false) => 1,
-        (css::Origin::Author, true) => 2,
-        (css::Origin::UserAgent, true) => 3,
+        (css::Origin::UserAgent, false) => Tier::UserAgentNormal,
+        (css::Origin::User, false) => Tier::UserNormal,
+        (css::Origin::Author, false) => Tier::AuthorNormal,
+        (css::Origin::Author, true) => Tier::AuthorImportant,
+        (css::Origin::User, true) => Tier::UserImportant,
+        (css::Origin::UserAgent, true) => Tier::UserAgentImportant,
     }
 }
 
@@ -14,7 +26,7 @@ pub(super) fn ordered_declarations<'a>(
     rules: &'a [css::Rule],
     inline: Option<&'a css::Parsed>,
 ) -> Vec<&'a Declared> {
-    let mut candidates: Vec<(u8, u32, usize, &Declared)> = Vec::new();
+    let mut candidates: Vec<(Tier, u32, usize, &Declared)> = Vec::new();
     for (position, rule) in rules.iter().enumerate() {
         let Some(specificity) = crate::selector::match_specificity(&rule.selectors, node) else {
             continue;

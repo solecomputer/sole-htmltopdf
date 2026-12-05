@@ -9,6 +9,7 @@ use html5ever::{ParseOpts, parse_document};
 use crate::contracts::{Doctype, Dom, Error, HtmlQuirksMode, Warning};
 use crate::dom::{Limits, NON_RENDERED, Node, NodeKind, Poison, Sink};
 
+#[must_use = "parse failures must be handled"]
 pub(crate) fn parse(
     bytes: Vec<u8>,
     origin: &str,
@@ -17,9 +18,76 @@ pub(crate) fn parse(
     max_depth: usize,
     encoding: Option<crate::encoding::Encoding>,
 ) -> Result<(Dom, Vec<Warning>), Error> {
-    let source = encoding
+    if max_nodes == 0 {
+        return parse_inner(bytes, origin, base, max_nodes, max_depth, encoding).into_result();
+    }
+    let mut allowance = crate::contracts::Allowance::<crate::contracts::DomNodes>::new(max_nodes);
+    parse_budgeted(bytes, origin, base, &mut allowance, max_depth, encoding)
+}
+
+#[must_use = "a shared parser limit must be handled"]
+pub(crate) fn parse_budgeted(
+    bytes: Vec<u8>,
+    origin: &str,
+    base: crate::contracts::DocumentBase,
+    allowance: &mut crate::contracts::Allowance<crate::contracts::DomNodes>,
+    max_depth: usize,
+    encoding: Option<crate::encoding::Encoding>,
+) -> Result<(Dom, Vec<Warning>), Error> {
+    if allowance.remaining() == 0 {
+        return Err(Error::DocumentTooComplex {
+            limit: "node count",
+            seen: 0,
+        });
+    }
+    let parsed = parse_inner(
+        bytes,
+        origin,
+        base,
+        allowance.remaining(),
+        max_depth,
+        encoding,
+    );
+    match &parsed {
+        ParseAttempt::Parsed { dom, .. } => allowance.debit(dom.parser_nodes_seen),
+        ParseAttempt::Refused { nodes_seen, .. } => allowance.debit(*nodes_seen),
+        ParseAttempt::DecodeFailed(_) => {}
+    }
+    parsed.into_result()
+}
+
+#[derive(Debug)]
+enum ParseAttempt {
+    Parsed { dom: Dom, warnings: Vec<Warning> },
+    Refused { cause: Error, nodes_seen: usize },
+    DecodeFailed(Error),
+}
+
+impl ParseAttempt {
+    #[must_use = "the parser outcome must be handled"]
+    fn into_result(self) -> Result<(Dom, Vec<Warning>), Error> {
+        match self {
+            Self::Parsed { dom, warnings } => Ok((dom, warnings)),
+            Self::Refused { cause, .. } | Self::DecodeFailed(cause) => Err(cause),
+        }
+    }
+}
+
+fn parse_inner(
+    bytes: Vec<u8>,
+    origin: &str,
+    base: crate::contracts::DocumentBase,
+    max_nodes: usize,
+    max_depth: usize,
+    encoding: Option<crate::encoding::Encoding>,
+) -> ParseAttempt {
+    let source = match encoding
         .unwrap_or(crate::encoding::Encoding::Utf8)
-        .decode(bytes, origin)?;
+        .decode(bytes, origin)
+    {
+        Ok(source) => source,
+        Err(cause) => return ParseAttempt::DecodeFailed(cause),
+    };
 
     let poison = Rc::new(Cell::new(None));
     let sink = Sink::new(
@@ -44,16 +112,19 @@ pub(crate) fn parse(
     let parsed = parser.finish();
 
     if let Some(poison) = parsed.poison {
-        return Err(match poison {
-            Poison::TooManyNodes => Error::DocumentTooComplex {
-                limit: "node count",
-                seen: parsed.nodes_seen,
+        return ParseAttempt::Refused {
+            nodes_seen: parsed.nodes_seen,
+            cause: match poison {
+                Poison::TooManyNodes => Error::DocumentTooComplex {
+                    limit: "node count",
+                    seen: parsed.nodes_seen,
+                },
+                Poison::TooDeep => Error::DocumentTooComplex {
+                    limit: "nesting depth",
+                    seen: parsed.nodes_seen,
+                },
             },
-            Poison::TooDeep => Error::DocumentTooComplex {
-                limit: "nesting depth",
-                seen: parsed.nodes_seen,
-            },
-        });
+        };
     }
 
     let doctype = parsed.document.children.borrow().iter().find_map(|child| {
@@ -83,8 +154,9 @@ pub(crate) fn parse(
         });
     }
 
-    Ok((
-        Dom {
+    ParseAttempt::Parsed {
+        dom: Dom {
+            parser_nodes_seen: parsed.nodes_seen,
             base,
             sheets: collect_sheets(&parsed.document),
             root: std::rc::Rc::clone(&parsed.document),
@@ -96,7 +168,7 @@ pub(crate) fn parse(
             },
         },
         warnings,
-    ))
+    }
 }
 
 const CHUNK_BYTES: usize = 16 * 1024;

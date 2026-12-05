@@ -9,9 +9,16 @@ input, resources, and output in your own host. Modern rendering is the default;
 select `RenderMode::Wkhtmltopdf0126(Bundle::wkhtmltopdf_0_12_6())` for the
 compatibility profile.
 
+This README describes version 0.0.2. The additive `render_documents` route was
+introduced after 0.0.1; the dependency example below targets 0.0.2.
+
+Preparation note (2026-11-11): 0.0.2 was an unreleased candidate when
+this text was prepared; 0.0.1 was the published release. The 0.0.2 registry
+examples apply after publication.
+
 ```toml
 [dependencies]
-sole-htmltopdf-engine = "0.0.1"
+sole-htmltopdf-engine = "0.0.2"
 ```
 
 ```rust
@@ -19,9 +26,19 @@ use sole_htmltopdf_engine::{render, InputRef, RenderHost, RenderOptions};
 ```
 
 Supply an `InputRef`, a `RenderHost`, and `RenderOptions`; `render` returns PDF
-bytes together with structured warnings. Applications that want the ready-made
+bytes together with structured warnings. `render` joins fragments into one
+document; the `render_documents` entry prepares independent ordered
+documents under one job envelope, retaining local styles and resource contexts.
+Applications that want the ready-made
 command line and the shorter `sole_htmltopdf` import can depend on
 `sole-htmltopdf` instead.
+
+In version 0.0.2, `RenderOptions.external_links` selects
+`ExternalLinks::Enabled` (default) or `Disabled` for both render entrances.
+Disabled omits URI annotations while preserving visible content and encountered
+link-refusal diagnostics. Enabled permits validated absolute HTTP(S)/mailto body
+links in both modern and legacy profiles. This is output policy,
+not a validation waiver or a network permission, and is not in version 0.0.1.
 
 The engine is designed for bounded, local, static documents. The engine owns no
 filesystem, network, clock, or environment access. Filesystem resources are

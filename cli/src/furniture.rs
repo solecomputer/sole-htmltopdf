@@ -3,7 +3,7 @@ use sole_htmltopdf::{
     VerticalPlacement,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Timestamp {
     pub(crate) year: i32,
     pub(crate) month: u32,
@@ -14,11 +14,11 @@ pub(crate) struct Timestamp {
 }
 
 impl Timestamp {
-    pub(crate) fn date(self) -> String {
+    pub(crate) fn date(&self) -> String {
         format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 
-    pub(crate) fn time(self) -> String {
+    pub(crate) fn time(&self) -> String {
         format!("{:02}:{:02}:{:02}", self.hour, self.minute, self.second)
     }
 }
@@ -89,7 +89,32 @@ const DEFAULT_SPACING: f32 = 0.0;
 
 const RULE_THICKNESS: f32 = 0.5;
 
-pub(crate) fn desugar(raw: &Raw, source_name: Option<&str>, clock: Timestamp) -> Desugared {
+#[derive(Debug, Clone, Copy)]
+enum TokenSource {
+    Named,
+    Unnamed,
+    PerDocument,
+}
+
+pub(crate) fn desugar(raw: &Raw, source_name: Option<&str>, clock: &Timestamp) -> Desugared {
+    let source = if source_name.is_some() {
+        TokenSource::Named
+    } else {
+        TokenSource::Unnamed
+    };
+    desugar_with_source(raw, source_name, source, clock)
+}
+
+pub(crate) fn desugar_documents(raw: &Raw, clock: &Timestamp) -> Desugared {
+    desugar_with_source(raw, None, TokenSource::PerDocument, clock)
+}
+
+fn desugar_with_source(
+    raw: &Raw,
+    source_name: Option<&str>,
+    source: TokenSource,
+    clock: &Timestamp,
+) -> Desugared {
     let mut out = Desugared {
         facts: DocumentFacts {
             title: None,
@@ -100,15 +125,15 @@ pub(crate) fn desugar(raw: &Raw, source_name: Option<&str>, clock: Timestamp) ->
         },
         ..Desugared::default()
     };
-    let bindings: Vec<(String, String)> = raw.replacements.clone();
+    let bindings = &raw.replacements;
     out.furniture.top = band(
         &raw.header,
         raw.header_spacing,
         raw.header_line,
         raw.header_font_name.as_deref(),
         raw.header_font_size,
-        &bindings,
-        source_name.is_some(),
+        bindings,
+        source,
         raw.header_html.is_some(),
         &mut out.notices,
     );
@@ -118,8 +143,8 @@ pub(crate) fn desugar(raw: &Raw, source_name: Option<&str>, clock: Timestamp) ->
         raw.footer_line,
         raw.footer_font_name.as_deref(),
         raw.footer_font_size,
-        &bindings,
-        source_name.is_some(),
+        bindings,
+        source,
         raw.footer_html.is_some(),
         &mut out.notices,
     );
@@ -137,7 +162,7 @@ fn band(
     font_name: Option<&str>,
     font_size: Option<f32>,
     bindings: &[(String, String)],
-    named_source: bool,
+    source: TokenSource,
 
     carries_document: bool,
     notices: &mut Vec<String>,
@@ -146,9 +171,9 @@ fn band(
         return None;
     }
     let parsed = [
-        parse(slots[0].as_deref(), bindings, named_source, notices),
-        parse(slots[1].as_deref(), bindings, named_source, notices),
-        parse(slots[2].as_deref(), bindings, named_source, notices),
+        parse(slots[0].as_deref(), bindings, source, notices),
+        parse(slots[1].as_deref(), bindings, source, notices),
+        parse(slots[2].as_deref(), bindings, source, notices),
     ];
     let size = font_size.unwrap_or(DEFAULT_FONT_SIZE);
     Some(MarginBand {
@@ -194,16 +219,14 @@ fn face_for(name: Option<&str>, notices: &mut Vec<String>) -> sole_htmltopdf::Fa
 fn parse(
     text: Option<&str>,
     bindings: &[(String, String)],
-    named_source: bool,
+    source: TokenSource,
     notices: &mut Vec<String>,
 ) -> Slot {
     let Some(text) = text else {
         return Slot::default();
     };
 
-    sole_htmltopdf::parse_template(text, |name| {
-        token_for(name, bindings, named_source, notices)
-    })
+    sole_htmltopdf::parse_template(text, |name| token_for(name, bindings, source, notices))
 }
 
 pub(crate) fn say(notice: &sole_htmltopdf::TemplateNotice) -> String {
@@ -225,11 +248,15 @@ pub(crate) fn say(notice: &sole_htmltopdf::TemplateNotice) -> String {
 fn token_for(
     name: &str,
     bindings: &[(String, String)],
-    named_source: bool,
+    source: TokenSource,
     notices: &mut Vec<String>,
 ) -> Option<PageToken> {
-    let (token, notice) = sole_htmltopdf::resolve_token(name, bindings, named_source)?;
-    if let Some(notice) = notice {
+    let (token, notice) =
+        sole_htmltopdf::resolve_token(name, bindings, !matches!(source, TokenSource::Unnamed))?;
+
+    let deferred = matches!(source, TokenSource::PerDocument)
+        && matches!(token, PageToken::Source | PageToken::Unanswerable(_));
+    if let Some(notice) = notice.filter(|_| !deferred) {
         notices.push(say(&notice));
     }
     Some(token)

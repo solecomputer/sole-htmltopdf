@@ -80,6 +80,12 @@ pub enum TemplateNotice {
     RebindRefused(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TemplateNotices {
+    Primary,
+    All,
+}
+
 #[must_use]
 pub fn resolve_token(
     name: &str,
@@ -328,15 +334,35 @@ pub struct DocumentFacts {
 
 impl PageFacts {
     #[must_use]
-    pub fn of(pages: &super::Pages, index: usize, document: &DocumentFacts) -> Self {
-        Self {
-            ordinal: index.saturating_add(1),
+    pub(crate) fn of(pages: &super::Pages, index: usize, document: &DocumentFacts) -> Option<Self> {
+        pages.pages.get(index)?;
+        Some(Self {
+            ordinal: index.checked_add(1)?,
             total: pages.pages.len(),
+
             title: document.title.clone(),
+
             source: document.source.clone(),
+
             date: document.date.clone(),
+
             time: document.time.clone(),
-        }
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn of_span(
+        pages: &super::Pages,
+        span: &super::DocumentSpan,
+        index: usize,
+        document: &DocumentFacts,
+    ) -> Option<Self> {
+        let number = span.page(pages, index)?;
+        Some(Self {
+            ordinal: number.ordinal(),
+            total: number.total(),
+            ..Self::of(pages, index, document)?
+        })
     }
 
     #[must_use]

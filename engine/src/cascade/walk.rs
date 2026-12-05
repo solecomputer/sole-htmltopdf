@@ -1,6 +1,7 @@
 use super::{
-    ComputedStyle, Diagnostics, NON_RENDERED, Node, NodeKind, SpacingEdges, SpecifiedEdges,
-    SpecifiedPaint, StyledNode, UNIMPLEMENTED_ATTRIBUTES, apply, css, ordered_declarations,
+    ComputedStyle, Diagnostics, NON_RENDERED, Node, NodeKind, SpacingEdges, SpecifiedDisplay,
+    SpecifiedEdges, SpecifiedPaint, StyledNode, UNIMPLEMENTED_ATTRIBUTES, apply, css,
+    ordered_declarations, undrawn_meaning,
 };
 
 pub(super) struct Walk<'a> {
@@ -63,7 +64,7 @@ impl<'a> Walk<'a> {
             flex_container: crate::contracts::FlexContainerStyle::default(),
             flex_item: crate::contracts::FlexItemStyle::default(),
         };
-        let mut hidden = false;
+        let mut display_state = SpecifiedDisplay::Visible;
 
         let mut borders = SpecifiedEdges::default();
         let mut paint = SpecifiedPaint::default();
@@ -82,7 +83,7 @@ impl<'a> Walk<'a> {
                 inherited.font_size,
                 &mut borders,
                 &mut paint,
-                &mut hidden,
+                &mut display_state,
                 &mut self.diagnostics.out_of_range,
             );
         }
@@ -105,14 +106,18 @@ impl<'a> Walk<'a> {
         }
         style.border = borders.promote(style.font_size, style.colour);
 
-        if hidden {
+        if display_state.is_hidden() {
             return None;
+        }
+
+        if node.tag().is_some() {
+            self.diagnostics.record_list_item(display_state);
         }
 
         let link = self.admitted_link(node, active_link);
 
         let image = read_image_request(node);
-        report_unimplemented_attributes(node, image.is_some(), self.diagnostics);
+        report_markup_not_drawn(node, image.is_some(), self.diagnostics);
 
         let tag = node.tag().map(str::to_owned);
         let text = match &node.kind {
@@ -180,6 +185,15 @@ impl<'a> Walk<'a> {
     }
 }
 
+fn report_markup_not_drawn(
+    node: &std::rc::Rc<Node>,
+    is_image: bool,
+    diagnostics: &mut Diagnostics,
+) {
+    report_unimplemented_attributes(node, is_image, diagnostics);
+    report_undrawn_element(node, diagnostics);
+}
+
 fn report_unimplemented_attributes(
     node: &std::rc::Rc<Node>,
     is_image: bool,
@@ -192,6 +206,18 @@ fn report_unimplemented_attributes(
         if node.attr(name).is_some() {
             diagnostics.html_attributes.record(name);
         }
+    }
+}
+
+fn report_undrawn_element(node: &std::rc::Rc<Node>, diagnostics: &mut Diagnostics) {
+    let Some(tag) = node.tag() else {
+        return;
+    };
+    let input_type = node.attr("type");
+    if let Some(meaning) = undrawn_meaning(tag, input_type.as_deref()) {
+        diagnostics
+            .presentation
+            .record(&format!("<{tag}> {meaning}"));
     }
 }
 

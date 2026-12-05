@@ -175,7 +175,8 @@ fn value_of(name: &str, parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
         },
         "display" => match keyword(parser).as_deref() {
             Some("none") => Outcome::Value(Property::DisplayNone),
-            Some("block" | "flow-root" | "list-item") => {
+            Some("list-item") => Outcome::Value(Property::DisplayListItem),
+            Some("block" | "flow-root") => {
                 Outcome::Value(Property::Display(crate::contracts::Display::Block))
             }
 

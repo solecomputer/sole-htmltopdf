@@ -31,6 +31,8 @@ pub(crate) struct Refusal {
 pub(crate) struct Templating<'a> {
     pub(crate) document: &'a DocumentFacts,
     pub(crate) bindings: &'a [(String, String)],
+    pub(crate) span: &'a crate::contracts::DocumentSpan,
+    pub(crate) notices: crate::contracts::TemplateNotices,
 }
 
 pub(crate) fn stamp(
@@ -42,10 +44,18 @@ pub(crate) fn stamp(
     templating: &Templating<'_>,
     warnings: &mut Vec<crate::contracts::Warning>,
 ) -> Result<(), Error> {
-    let &Templating { document, bindings } = templating;
+    let &Templating {
+        document,
+        bindings,
+        span,
+        notices,
+    } = templating;
 
     if furniture.is_empty() {
         return Ok(());
+    }
+    if notices == crate::contracts::TemplateNotices::All {
+        complete_notices(furniture, subdocuments, templating, warnings);
     }
 
     let total = pages.pages.len();
@@ -53,7 +63,8 @@ pub(crate) fn stamp(
     let mut pages_with_overlap = 0_usize;
     let mut refusals: Vec<Refusal> = Vec::new();
     for index in 0..total {
-        let facts = PageFacts::of(pages, index, document);
+        let facts =
+            PageFacts::of_span(pages, span, index, document).ok_or(Error::InvalidPageSpan)?;
         let mut placed = Vec::new();
         let mut overlaps = 0_usize;
 
@@ -124,12 +135,12 @@ fn report_refusals(refusals: Vec<Refusal>, warnings: &mut Vec<crate::contracts::
     for refusal in refusals {
         let remedy = match refusal.axis {
             crate::contracts::Axis::Vertical => {
-                "raise the page margin on that edge, or shorten the markup"
+                "its text is not drawn, so raise the page margin on that edge or shorten the markup"
             }
 
             crate::contracts::Axis::Horizontal => {
-                "widen the page, reduce the side margins, or break the markup \
-                 so it can wrap"
+                "its text is not drawn, so widen the page, reduce the side margins, \
+                 or break the markup so it can wrap"
             }
         };
         warnings.push(crate::contracts::Warning::FurnitureTooBig {
@@ -276,7 +287,12 @@ fn unsupplied_facts(
             use crate::contracts::PageToken as Token;
             let missing = match *token {
                 Token::Title if document.title.is_none() => "the document title",
-                Token::Source if document.source.is_none() => "the input's name",
+                Token::Source
+                    if document.source.is_none()
+                        && templating.notices == crate::contracts::TemplateNotices::Primary =>
+                {
+                    "the input's name"
+                }
                 Token::Date if document.date.is_none() => "[date]",
                 Token::Time if document.time.is_none() => "[time]",
 
@@ -295,6 +311,82 @@ fn unsupplied_facts(
         }
     }
     unsupplied
+}
+
+fn complete_notices(
+    furniture: &Furniture,
+    subdocuments: &crate::contracts::Subdocuments,
+    templating: &Templating<'_>,
+    warnings: &mut Vec<crate::contracts::Warning>,
+) {
+    for (band, named) in [
+        (furniture.top.as_ref(), "top"),
+        (furniture.bottom.as_ref(), "bottom"),
+    ] {
+        let Some(band) = band else { continue };
+        for content in &band.content {
+            match content {
+                crate::contracts::BoxContent::Slot(slot) => {
+                    for token in slot.tokens() {
+                        match token {
+                            crate::contracts::PageToken::Unanswerable(name) => {
+                                let _ = report_resolution(name, named, templating, warnings);
+                            }
+                            crate::contracts::PageToken::Source => {
+                                let _ = report_resolution("webpage", named, templating, warnings);
+                            }
+                            crate::contracts::PageToken::Page
+                            | crate::contracts::PageToken::Pages
+                            | crate::contracts::PageToken::Title
+                            | crate::contracts::PageToken::Date
+                            | crate::contracts::PageToken::Time
+                            | crate::contracts::PageToken::Replaced(_) => {}
+                        }
+                    }
+                }
+                crate::contracts::BoxContent::Document(id) => {
+                    if let Some(tree) = subdocuments.get(*id) {
+                        complete_tree_notices(&tree.root, named, templating, warnings);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn complete_tree_notices(
+    node: &crate::contracts::BoxNode,
+    band: &'static str,
+    templating: &Templating<'_>,
+    warnings: &mut Vec<crate::contracts::Warning>,
+) {
+    if let crate::contracts::InlineContent::Text(text) = &node.content {
+        let _ = crate::contracts::parse_template(text, |name| {
+            report_resolution(name, band, templating, warnings)
+        });
+    }
+    for child in &node.children {
+        complete_tree_notices(child, band, templating, warnings);
+    }
+}
+
+#[must_use]
+fn report_resolution(
+    name: &str,
+    band: &'static str,
+    templating: &Templating<'_>,
+    warnings: &mut Vec<crate::contracts::Warning>,
+) -> Option<crate::contracts::PageToken> {
+    let named = templating.document.source.is_some();
+    let (token, primary) = crate::contracts::resolve_token(name, templating.bindings, named)?;
+    let underlying = crate::contracts::builtin_token(name, named).and_then(|(_, notice)| notice);
+    for notice in [primary, underlying].into_iter().flatten() {
+        let raised = crate::contracts::Warning::FurnitureTemplate { band, notice };
+        if !warnings.contains(&raised) {
+            warnings.push(raised);
+        }
+    }
+    Some(token)
 }
 
 fn collect_tokens(

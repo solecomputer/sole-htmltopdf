@@ -3,12 +3,13 @@ use super::{
     SpacingEdges, StyledNode, StyledTree, Walk, Warning, css,
 };
 
-pub(crate) fn cascade(
+#[must_use = "cascade failure must be handled"]
+pub(crate) fn cascade_in_environment(
     dom: Dom,
     linked_texts: Vec<Option<String>>,
     colours: crate::contracts::Colours,
 
-    medium: crate::contracts::Evaluated,
+    medium: crate::contracts::MediaEnvironment,
     link_policy: crate::contracts::LinkPolicy,
 
     seed: Option<crate::contracts::RootSeed>,
@@ -16,33 +17,71 @@ pub(crate) fn cascade(
     let linked_texts = linked_texts
         .into_iter()
         .map(|source| {
-            source.map(|text| crate::inputs::AuthorSheet {
+            source.map(|text| crate::contracts::AuthorSheet {
                 origin: "<linked stylesheet>".to_owned(),
                 text,
                 base: None,
             })
         })
         .collect();
-    cascade_with_author_sheets(
+    cascade_with_supplied_sheets(
         dom,
         linked_texts,
         colours,
         medium,
         link_policy,
         seed,
-        Vec::new(),
+        crate::contracts::SuppliedStylesheets::default(),
     )
 }
 
-pub(crate) fn cascade_with_author_sheets(
+#[must_use = "cascade failures must be handled"]
+pub(crate) fn cascade_with_supplied_sheets(
     dom: Dom,
-    linked_texts: Vec<Option<crate::inputs::AuthorSheet>>,
+    linked_texts: Vec<Option<crate::contracts::AuthorSheet>>,
     colours: crate::contracts::Colours,
-    medium: crate::contracts::Evaluated,
+    medium: crate::contracts::MediaEnvironment,
     link_policy: crate::contracts::LinkPolicy,
     seed: Option<crate::contracts::RootSeed>,
-    author_sheets: Vec<crate::inputs::AuthorSheet>,
+    supplied: crate::contracts::SuppliedStylesheets,
 ) -> Result<(StyledTree, Vec<Warning>, crate::contracts::LinkRefusals), Error> {
+    let result = cascade_with_borrowed_sheets(
+        dom,
+        linked_texts,
+        colours,
+        medium,
+        link_policy,
+        seed,
+        &supplied.borrowed(),
+    );
+
+    drop(supplied);
+    let crate::contracts::CascadedBody {
+        mut styled,
+        supplied_furniture,
+        mut warnings,
+        supplied_warnings,
+        link_refusals,
+    } = result?;
+
+    crate::css::merge_furniture(&mut styled.furniture, supplied_furniture);
+    warnings.extend(supplied_warnings);
+    Ok((styled, warnings, link_refusals))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ordered traversal owns document sources and all cascade collectors"
+)]
+pub(crate) fn cascade_with_borrowed_sheets(
+    dom: Dom,
+    linked_texts: Vec<Option<crate::contracts::AuthorSheet>>,
+    colours: crate::contracts::Colours,
+    medium: crate::contracts::MediaEnvironment,
+    link_policy: crate::contracts::LinkPolicy,
+    seed: Option<crate::contracts::RootSeed>,
+    supplied: &crate::contracts::BorrowedSuppliedStylesheets<'_>,
+) -> Result<crate::contracts::CascadedBody, Error> {
     let style = initial_style(seed.as_ref())?;
 
     let Dom {
@@ -56,7 +95,10 @@ pub(crate) fn cascade_with_author_sheets(
     let mut furniture = crate::contracts::Furniture::default();
     let mut author_page = crate::contracts::AuthorPage::default();
     let mut font_faces = Vec::new();
-    let ua = css::parse_sheet(css::USER_AGENT_STYLESHEET, css::Origin::UserAgent, medium);
+    let ua = css::parse_sheet(
+        css::USER_AGENT_STYLESHEET,
+        &css::StylesheetContext::new(css::Origin::UserAgent, medium),
+    );
 
     debug_assert!(
         ua.refused_selectors.is_empty() && ua.malformed.is_empty(),
@@ -68,7 +110,7 @@ pub(crate) fn cascade_with_author_sheets(
     for sheet in sheets {
         let (source, media) = match sheet {
             crate::contracts::SheetRef::Inline { text, media } => (
-                Some(crate::inputs::AuthorSheet {
+                Some(crate::contracts::AuthorSheet {
                     origin: "<style>".to_owned(),
                     text,
                     base: match &base {
@@ -95,7 +137,10 @@ pub(crate) fn cascade_with_author_sheets(
         let Some(source) = source else {
             continue;
         };
-        let sheet = css::parse_sheet(&source.text, css::Origin::Author, medium);
+        let sheet = css::parse_sheet(
+            &source.text,
+            &css::StylesheetContext::new(css::Origin::Author, medium),
+        );
         append_font_faces(&mut font_faces, &sheet, &source);
         merge_diagnostics(&mut diagnostics, &sheet);
 
@@ -107,14 +152,18 @@ pub(crate) fn cascade_with_author_sheets(
         diagnostics.translated.merge(&sheet.page.translated);
         rules.extend(sheet.rules);
     }
-    let supplied_warnings = append_author_sheets(
-        author_sheets,
+    let mut supplied_furniture = crate::contracts::Furniture::default();
+    let mut supplied_warnings = append_author_sheets(
+        supplied.author,
         medium,
         &mut rules,
-        &mut furniture,
+        &mut supplied_furniture,
         &mut author_page,
         &mut font_faces,
     );
+    if let Some(user) = supplied.user {
+        supplied_warnings.extend(append_user_sheet(user, medium, &mut rules));
+    }
 
     let styled = Walk::new(
         &rules,
@@ -132,24 +181,25 @@ pub(crate) fn cascade_with_author_sheets(
         image: None,
         link: None,
     });
-    let mut warnings = diagnostics.into_warnings();
-    warnings.extend(supplied_warnings);
-    Ok((
-        StyledTree {
+    let warnings = diagnostics.into_warnings();
+    Ok(crate::contracts::CascadedBody {
+        supplied_furniture,
+        styled: StyledTree {
             author_page,
             font_faces,
             furniture,
             root: styled,
         },
         warnings,
+        supplied_warnings,
         link_refusals,
-    ))
+    })
 }
 
 fn append_font_faces(
     faces: &mut Vec<crate::font::FaceRequest>,
     sheet: &css::Sheet,
-    source: &crate::inputs::AuthorSheet,
+    source: &crate::contracts::AuthorSheet,
 ) {
     faces.extend(
         sheet
@@ -165,23 +215,35 @@ fn append_font_faces(
 }
 
 fn merge_diagnostics(diagnostics: &mut Diagnostics, sheet: &css::Sheet) {
-    diagnostics.unsupported.merge(&sheet.unsupported);
-    diagnostics.malformed.merge(&sheet.malformed);
-    diagnostics.unterminated |= sheet.unterminated;
-    diagnostics.refused.merge(&sheet.refused_selectors);
-    diagnostics.page_selectors.merge(&sheet.page_selectors);
-    diagnostics
-        .media_unsupported
-        .merge(&sheet.media_unsupported);
-    diagnostics.media_malformed.merge(&sheet.media_malformed);
-    diagnostics.media_too_deep = diagnostics
-        .media_too_deep
-        .saturating_add(sheet.media_too_deep);
+    let css::Sheet {
+        rules: _,
+        font_faces: _,
+        user_at_rules: _,
+        unsupported,
+        malformed,
+        unterminated,
+        refused_selectors,
+        page_selectors,
+        page: _,
+        media_unsupported,
+        media_malformed,
+        media_too_deep,
+        translated,
+    } = sheet;
+    diagnostics.unsupported.merge(unsupported);
+    diagnostics.malformed.merge(malformed);
+    diagnostics.unterminated |= *unterminated;
+    diagnostics.refused.merge(refused_selectors);
+    diagnostics.page_selectors.merge(page_selectors);
+    diagnostics.media_unsupported.merge(media_unsupported);
+    diagnostics.media_malformed.merge(media_malformed);
+    diagnostics.media_too_deep = diagnostics.media_too_deep.saturating_add(*media_too_deep);
+    diagnostics.translated.merge(translated);
 }
 
 fn append_author_sheets(
-    author_sheets: Vec<crate::inputs::AuthorSheet>,
-    medium: crate::contracts::Evaluated,
+    author_sheets: &[crate::contracts::AuthorSheet],
+    medium: crate::contracts::MediaEnvironment,
     rules: &mut Vec<css::Rule>,
     furniture: &mut crate::contracts::Furniture,
     author_page: &mut crate::contracts::AuthorPage,
@@ -189,23 +251,13 @@ fn append_author_sheets(
 ) -> Vec<Warning> {
     let mut warnings = Vec::new();
     for supplied in author_sheets {
-        let sheet = css::parse_sheet(&supplied.text, css::Origin::Author, medium);
-        append_font_faces(font_faces, &sheet, &supplied);
+        let sheet = css::parse_sheet(
+            &supplied.text,
+            &css::StylesheetContext::new(css::Origin::Author, medium),
+        );
+        append_font_faces(font_faces, &sheet, supplied);
         let mut supplied_diagnostics = Diagnostics::default();
-        supplied_diagnostics.unsupported.merge(&sheet.unsupported);
-        supplied_diagnostics.malformed.merge(&sheet.malformed);
-        supplied_diagnostics.unterminated |= sheet.unterminated;
-        supplied_diagnostics.refused.merge(&sheet.refused_selectors);
-        supplied_diagnostics
-            .page_selectors
-            .merge(&sheet.page_selectors);
-        supplied_diagnostics
-            .media_unsupported
-            .merge(&sheet.media_unsupported);
-        supplied_diagnostics
-            .media_malformed
-            .merge(&sheet.media_malformed);
-        supplied_diagnostics.media_too_deep = sheet.media_too_deep;
+        merge_diagnostics(&mut supplied_diagnostics, &sheet);
         if sheet.page.seen {
             crate::css::merge_furniture(furniture, sheet.page.furniture);
             author_page.merge(sheet.page.author);
@@ -222,12 +274,46 @@ fn append_author_sheets(
             .collect::<Vec<_>>();
         if !issues.is_empty() {
             warnings.push(Warning::StylesheetDiagnostics {
-                path: supplied.origin,
+                path: supplied.origin.clone(),
                 issues,
             });
         }
     }
     warnings
+}
+
+fn append_user_sheet(
+    supplied: &crate::contracts::UserSheet,
+    medium: crate::contracts::MediaEnvironment,
+    rules: &mut Vec<css::Rule>,
+) -> Vec<Warning> {
+    let sheet = css::parse_sheet(
+        &supplied.text,
+        &css::StylesheetContext::new(css::Origin::User, medium),
+    );
+    let mut diagnostics = Diagnostics::default();
+    merge_diagnostics(&mut diagnostics, &sheet);
+    let mut issues = diagnostics
+        .into_warnings()
+        .into_iter()
+        .map(|warning| warning.to_string())
+        .collect::<Vec<_>>();
+    if !sheet.user_at_rules.is_empty() {
+        issues.push(format!(
+            "{} user-origin page/font-face block(s) are not supported (for example: {}); their contents were not applied",
+            sheet.user_at_rules.total, sheet.user_at_rules.samples.join(", "),
+        ));
+    }
+
+    rules.extend(sheet.rules);
+    if issues.is_empty() {
+        Vec::new()
+    } else {
+        vec![Warning::StylesheetDiagnostics {
+            path: supplied.origin.clone(),
+            issues,
+        }]
+    }
 }
 
 fn initial_style(seed: Option<&crate::contracts::RootSeed>) -> Result<ComputedStyle, Error> {

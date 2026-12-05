@@ -1,12 +1,29 @@
 use super::{ComputedStyle, FlexContainerUpdate, FlexItemUpdate, FontSize, Property, Sampled, css};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpecifiedDisplay {
+    Hidden,
+    Visible,
+    UnsupportedListItem,
+}
+
+impl SpecifiedDisplay {
+    #[must_use]
+    pub(super) fn is_hidden(self) -> bool {
+        match self {
+            Self::Hidden => true,
+            Self::Visible | Self::UnsupportedListItem => false,
+        }
+    }
+}
+
 pub(super) fn apply(
     property: Property,
     style: &mut ComputedStyle,
     parent_font_size: FontSize,
     borders: &mut SpecifiedEdges,
     paint: &mut SpecifiedPaint,
-    hidden: &mut bool,
+    display_state: &mut SpecifiedDisplay,
     out_of_range: &mut Sampled,
 ) {
     match property {
@@ -39,10 +56,14 @@ pub(super) fn apply(
         Property::Border(update) => borders.absorb(&update),
 
         Property::BorderCollapseSeparate => {}
-        Property::DisplayNone => *hidden = true,
+        Property::DisplayNone => *display_state = SpecifiedDisplay::Hidden,
+        Property::DisplayListItem => {
+            *display_state = SpecifiedDisplay::UnsupportedListItem;
+            style.display = crate::contracts::Display::Block;
+        }
 
         Property::Display(display) => {
-            *hidden = false;
+            *display_state = SpecifiedDisplay::Visible;
             style.display = display;
         }
         Property::FlexContainer(update) => match update {

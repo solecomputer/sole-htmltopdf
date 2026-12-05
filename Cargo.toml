@@ -3,7 +3,7 @@ resolver = "3"
 members = ["engine", "cli"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT OR Apache-2.0"
@@ -22,7 +22,7 @@ read-fonts = { version = "=0.43.3", default-features = false, features = ["std"]
 selectors = "0.28"
 subsetter = { version = "0.2.6", default-features = false }
 thiserror = "2"
-url = "2.5"
+url = "2.5.9"
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
 unicode-script = "0.5.8"
 unicode-segmentation = "1.13.3"
@@ -45,6 +45,7 @@ float_cmp = "deny"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 doc_markdown = "allow"
+assert_is_empty = "allow"
 must_use_candidate = "warn"
 disallowed_types = "deny"
 disallowed_methods = "deny"

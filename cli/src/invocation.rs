@@ -1,18 +1,12 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use crate::contracts::{Destination, Error, Invocation, Margins, Notice, Orientation, Source};
+use crate::contracts::{
+    Destination, EXTERNAL_LINKS_DISABLE, EXTERNAL_LINKS_ENABLE, EndpointSelection, Error,
+    ExternalLinkSelection, Invocation, Margins, Notice, Orientation, Request, STREAM,
+    USER_STYLESHEET_TRANSLATION, UserStylesheetForm, UserStylesheetSelection,
+};
 use crate::flags::{self, Disposition, Value};
-
-const STREAM: &str = "-";
-
-pub(crate) enum Request {
-    Help,
-
-    ExtendedHelp,
-    Version,
-    Render(Box<Invocation>, Vec<Notice>),
-}
 
 pub(crate) fn read<I: IntoIterator<Item = OsString>>(arguments: I) -> Result<Request, Error> {
     let argv: Vec<OsString> = arguments.into_iter().collect();
@@ -72,24 +66,28 @@ pub(crate) fn read<I: IntoIterator<Item = OsString>>(arguments: I) -> Result<Req
                 "--version" => return Ok(Request::Version),
                 _ => {}
             }
+            record_input_paths(flag.long, &values, &mut settings.input_paths);
             match flag.disposition {
                 Disposition::Implemented => apply(flag.long, &values, &mut settings)?,
                 Disposition::Translated(difference) => {
                     apply(flag.long, &values, &mut settings)?;
-                    notices.push(Notice::Translated {
-                        flag: flag.long,
-                        difference,
-                    });
+
+                    if flag.long != "--user-style-sheet" {
+                        notices.push(Notice::Translated {
+                            flag: flag.long,
+                            difference,
+                        });
+                    }
                 }
 
-                Disposition::Unsupported if flag.long == "--user-style-sheet" => {
-                    notices.push(Notice::UnsupportedUserStylesheet);
-                }
                 Disposition::Unsupported => notices.push(Notice::Unsupported { flag: flag.long }),
 
                 Disposition::ModeDependent { modern, emulation } => {
                     apply(flag.long, &values, &mut settings)?;
                     deferred.push((flag.long, modern, emulation));
+                }
+                Disposition::FinalTranslation(_) => {
+                    apply(flag.long, &values, &mut settings)?;
                 }
                 Disposition::Refused(reason) => {
                     return Err(Error::RefusedOption {
@@ -105,15 +103,62 @@ pub(crate) fn read<I: IntoIterator<Item = OsString>>(arguments: I) -> Result<Req
 }
 
 fn finish(
-    settings: Settings,
+    mut settings: Settings,
     deferred: Vec<(&'static str, &'static str, &'static str)>,
     positional: Vec<OsString>,
     mut notices: Vec<Notice>,
 ) -> Result<Request, Error> {
-    let (source, destination, positional_notices) = ends(positional)?;
+    let EndpointSelection {
+        sources,
+        destination,
+        notices: positional_notices,
+        input_paths: mut protected_inputs,
+    } = crate::endpoints::resolve(positional)?;
     notices.extend(positional_notices);
+    protected_inputs.append(&mut settings.input_paths);
+
+    if let Destination::File(output) = &destination {
+        let conflicts = protected_inputs
+            .iter()
+            .any(|input| input.as_os_str() == output.as_os_str());
+        if conflicts {
+            return Err(Error::OutputIsInput {
+                path: output.clone(),
+            });
+        }
+    }
 
     let mode = resolve_mode(&settings, deferred, &mut notices);
+    if let Some(notice) = external_link_notice(settings.external_links) {
+        notices.push(notice);
+    }
+
+    let device_dpi = if settings.quirks {
+        None
+    } else {
+        settings.raw_dpi.as_deref().map(parse_dpi).transpose()?
+    };
+    let user_stylesheet = match resolve_user_stylesheet(settings.raw_user_stylesheet.take()) {
+        UserStylesheetSelection::Absent => None,
+        UserStylesheetSelection::Cleared => {
+            notices.push(Notice::Translated {
+                flag: "--user-style-sheet",
+                difference: USER_STYLESHEET_TRANSLATION,
+            });
+            None
+        }
+        UserStylesheetSelection::Local(path) => {
+            notices.push(Notice::Translated {
+                flag: "--user-style-sheet",
+                difference: USER_STYLESHEET_TRANSLATION,
+            });
+            Some(path)
+        }
+        UserStylesheetSelection::Unsupported(form) => {
+            notices.push(Notice::UnsupportedUserStylesheetForm { form });
+            None
+        }
+    };
     if settings.asset_root.is_some() && settings.allow_local_files {
         notices.push(Notice::Translated {
             flag: "--enable-local-file-access",
@@ -122,10 +167,12 @@ fn finish(
     }
     Ok(Request::Render(
         Box::new(Invocation {
-            source,
+            sources,
             destination,
+            protected_inputs,
             allow_local_files: settings.allow_local_files,
             stylesheets: settings.stylesheets,
+            user_stylesheet,
             asset_root: settings.asset_root,
             page_size: settings.page_size,
             orientation: settings.orientation,
@@ -137,14 +184,62 @@ fn finish(
             quiet: settings.quiet,
             strict: settings.strict,
             colours: settings.colours,
+            output_colours: settings.output_colours,
             zoom: settings.zoom,
+            device_dpi,
             medium: settings.medium.unwrap_or_default(),
             images: settings.images,
+            external_links: settings.external_links.output(),
             furniture: settings.furniture,
             mode,
         }),
         notices,
     ))
+}
+
+#[must_use]
+fn resolve_user_stylesheet(raw: Option<OsString>) -> UserStylesheetSelection {
+    let Some(raw) = raw else {
+        return UserStylesheetSelection::Absent;
+    };
+    if raw.is_empty() {
+        return UserStylesheetSelection::Cleared;
+    }
+    let bytes = raw.as_os_str().as_encoded_bytes();
+    if bytes == b"-" {
+        return UserStylesheetSelection::Unsupported(UserStylesheetForm::Stdin);
+    }
+    let drive = matches!(bytes.get(..3), Some([letter, b':', b'/' | b'\\']) if letter.is_ascii_alphabetic());
+    if cfg!(windows) && drive {
+        return UserStylesheetSelection::Local(PathBuf::from(raw));
+    }
+    if bytes
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"data:"))
+    {
+        return UserStylesheetSelection::Unsupported(UserStylesheetForm::Data);
+    }
+    let scheme = bytes
+        .iter()
+        .position(|byte| *byte == b':')
+        .and_then(|colon| {
+            let name = bytes.get(..colon)?;
+            let tail = bytes.get(colon..)?;
+            let valid = name.first().is_some_and(u8::is_ascii_alphabetic)
+                && name.iter().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(*byte, b'+' | b'-' | b'.')
+                });
+            (valid && tail.starts_with(b"://")).then_some(name)
+        });
+    if let Some(name) = scheme {
+        let form = if name.eq_ignore_ascii_case(b"file") {
+            UserStylesheetForm::FileUrl
+        } else {
+            UserStylesheetForm::Url
+        };
+        return UserStylesheetSelection::Unsupported(form);
+    }
+    UserStylesheetSelection::Local(PathBuf::from(raw))
 }
 
 fn option_text(
@@ -200,8 +295,10 @@ fn take_values(
 )]
 #[derive(Debug, Default)]
 struct Settings {
+    input_paths: Vec<PathBuf>,
     allow_local_files: bool,
     stylesheets: Vec<PathBuf>,
+    raw_user_stylesheet: Option<OsString>,
     asset_root: Option<PathBuf>,
 
     quirks: bool,
@@ -218,13 +315,42 @@ struct Settings {
     strict: bool,
 
     colours: sole_htmltopdf::Colours,
+    output_colours: sole_htmltopdf::OutputColours,
 
     zoom: Option<sole_htmltopdf::Zoom>,
+    raw_dpi: Option<OsString>,
 
     medium: Option<sole_htmltopdf::Medium>,
     images: sole_htmltopdf::Images,
+    external_links: ExternalLinkSelection,
 
     furniture: crate::furniture::Raw,
+}
+
+const INPUT_FILE_FLAGS: &[(&str, usize)] = &[
+    ("--radiobutton-checked-svg", 0),
+    ("--stylesheet", 0),
+    ("--cookie-jar", 0),
+    ("--allow", 0),
+    ("--checkbox-checked-svg", 0),
+    ("--checkbox-svg", 0),
+    ("--post-file", 1),
+    ("--radiobutton-svg", 0),
+    ("--ssl-crt-path", 0),
+    ("--ssl-key-path", 0),
+    ("--user-style-sheet", 0),
+    ("--footer-html", 0),
+    ("--header-html", 0),
+    ("--xsl-style-sheet", 0),
+];
+
+fn record_input_paths(long: &'static str, values: &[OsString], inputs: &mut Vec<PathBuf>) {
+    let index = INPUT_FILE_FLAGS
+        .iter()
+        .find_map(|(flag, position)| (*flag == long).then_some(*position));
+    if let Some(path) = index.and_then(|position| values.get(position)) {
+        inputs.push(PathBuf::from(path));
+    }
 }
 
 fn resolve_mode(
@@ -246,12 +372,57 @@ fn resolve_mode(
         sole_htmltopdf::RenderMode::Modern
     };
     for (flag, modern, emulation) in deferred {
+        if settings.quirks && flag == "--dpi" {
+            notices.push(Notice::Unsupported { flag });
+            continue;
+        }
         notices.push(Notice::Translated {
             flag,
             difference: if settings.quirks { emulation } else { modern },
         });
     }
     mode
+}
+
+#[must_use]
+fn external_link_notice(choice: ExternalLinkSelection) -> Option<Notice> {
+    let (flag, difference) = match choice {
+        ExternalLinkSelection::Absent => return None,
+        ExternalLinkSelection::Enabled => ("--enable-external-links", EXTERNAL_LINKS_ENABLE),
+        ExternalLinkSelection::Disabled => ("--disable-external-links", EXTERNAL_LINKS_DISABLE),
+    };
+    Some(Notice::Translated { flag, difference })
+}
+
+#[must_use = "invalid modern DPI must be reported"]
+fn parse_dpi(value: &OsStr) -> Result<sole_htmltopdf::DeviceDpi, Error> {
+    let invalid = || Error::InvalidValue {
+        name: "--dpi",
+        value: value.to_str().unwrap_or("<non-UTF8>").to_owned(),
+        expected: "a positive integer from 1 to 4294967295, such as 96",
+    };
+    let text = value.to_str().ok_or_else(invalid)?.trim_ascii();
+    let digits = text.strip_prefix('+').unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let number = digits.parse::<u32>().map_err(|_| invalid())?;
+    sole_htmltopdf::DeviceDpi::try_new(number).map_err(|_| invalid())
+}
+
+#[must_use = "invalid orientation values must be reported"]
+fn parse_orientation(value: String, name: &'static str) -> Result<Orientation, Error> {
+    if value.eq_ignore_ascii_case("Landscape") {
+        Ok(Orientation::Landscape)
+    } else if value.eq_ignore_ascii_case("Portrait") {
+        Ok(Orientation::Portrait)
+    } else {
+        Err(Error::InvalidValue {
+            name,
+            value,
+            expected: "Portrait or Landscape",
+        })
+    }
 }
 
 fn apply(long: &'static str, values: &[OsString], settings: &mut Settings) -> Result<(), Error> {
@@ -266,6 +437,9 @@ fn apply(long: &'static str, values: &[OsString], settings: &mut Settings) -> Re
     };
     match long {
         "--quirks" => settings.quirks = true,
+        "--dpi" => {
+            settings.raw_dpi = values.first().cloned();
+        }
 
         "--enable-smart-shrinking" => {
             settings.smart_shrinking = Some(sole_htmltopdf::SmartShrinking::On);
@@ -276,21 +450,7 @@ fn apply(long: &'static str, values: &[OsString], settings: &mut Settings) -> Re
         "--page-size" => settings.page_size = Some(first()),
         "--page-width" => settings.page_width = Some(unit(&first(), long)?),
         "--page-height" => settings.page_height = Some(unit(&first(), long)?),
-        "--orientation" => {
-            let value = first();
-
-            if value.eq_ignore_ascii_case("Landscape") {
-                settings.orientation = Some(Orientation::Landscape);
-            } else if value.eq_ignore_ascii_case("Portrait") {
-                settings.orientation = Some(Orientation::Portrait);
-            } else {
-                return Err(Error::InvalidValue {
-                    name: long,
-                    value,
-                    expected: "Portrait or Landscape",
-                });
-            }
-        }
+        "--orientation" => settings.orientation = Some(parse_orientation(first(), long)?),
         "--margin-top" => settings.margins.top = Some(unit(&first(), long)?),
         "--margin-bottom" => settings.margins.bottom = Some(unit(&first(), long)?),
         "--margin-left" => settings.margins.left = Some(unit(&first(), long)?),
@@ -321,6 +481,7 @@ fn apply(long: &'static str, values: &[OsString], settings: &mut Settings) -> Re
             settings.zoom =
                 Some(sole_htmltopdf::Zoom::try_new(factor).map_err(|_| out_of_bound())?);
         }
+        "--grayscale" => settings.output_colours = sole_htmltopdf::OutputColours::Grayscale,
         "--background" => settings.colours = sole_htmltopdf::Colours::On,
         "--no-background" => settings.colours = sole_htmltopdf::Colours::Off,
 
@@ -353,6 +514,9 @@ fn apply(long: &'static str, values: &[OsString], settings: &mut Settings) -> Re
                 .unwrap_or_default();
             settings.furniture.replacements.push((name, value));
         }
+        "--enable-external-links" => settings.external_links = ExternalLinkSelection::Enabled,
+        "--disable-external-links" => settings.external_links = ExternalLinkSelection::Disabled,
+
         "--images" => settings.images = sole_htmltopdf::Images::On,
         "--no-images" => settings.images = sole_htmltopdf::Images::Off,
         "--help" | "--extended-help" | "--version" => {}
@@ -370,6 +534,10 @@ fn apply_path_input(
 ) -> Option<Result<(), Error>> {
     let path = || PathBuf::from(values.first().cloned().unwrap_or_default());
     match long {
+        "--user-style-sheet" => {
+            settings.raw_user_stylesheet = values.first().cloned();
+            Some(Ok(()))
+        }
         "--stylesheet" => {
             let path = path();
             if path.as_os_str() == STREAM {
@@ -458,111 +626,4 @@ fn unit(text: &str, name: &'static str) -> Result<f32, Error> {
         _ => return Err(invalid()),
     };
     Ok(points)
-}
-
-enum Object {
-    Page { path: OsString, named: bool },
-    Cover { path: OsString },
-    Toc,
-}
-
-fn objects(positional: Vec<OsString>) -> Vec<Object> {
-    let mut out: Vec<Object> = Vec::new();
-    let mut iterator = positional.into_iter();
-    while let Some(token) = iterator.next() {
-        match token.to_string_lossy().as_ref() {
-            "page" => {
-                if let Some(path) = iterator.next() {
-                    out.push(Object::Page { path, named: true });
-                }
-            }
-            "cover" => {
-                if let Some(path) = iterator.next() {
-                    out.push(Object::Cover { path });
-                }
-            }
-            "toc" => out.push(Object::Toc),
-            _ => out.push(Object::Page {
-                path: token,
-                named: false,
-            }),
-        }
-    }
-    out
-}
-
-fn ends(positional: Vec<OsString>) -> Result<(Source, Destination, Vec<Notice>), Error> {
-    let mut objects = objects(positional);
-
-    let Some(Object::Page {
-        path: output,
-        named: false,
-    }) = objects.pop()
-    else {
-        return Err(Error::Usage);
-    };
-
-    let mut notices: Vec<Notice> = Vec::new();
-    let mut pages: Vec<OsString> = Vec::new();
-    let mut covers: Vec<OsString> = Vec::new();
-    let mut toc_requested = false;
-    for object in objects {
-        match object {
-            Object::Toc => toc_requested = true,
-            Object::Cover { path } => covers.push(path),
-            Object::Page { path, .. } => pages.push(path),
-        }
-    }
-
-    let mut remaining = pages.into_iter();
-    let input = if let Some(page) = remaining.next() {
-        page
-    } else {
-        let cover = covers.first().cloned().ok_or(Error::Usage)?;
-        notices.push(Notice::CoverRenderedAsPage {
-            path: cover.to_string_lossy().into_owned(),
-        });
-        covers.remove(0);
-        cover
-    };
-
-    if toc_requested {
-        notices.push(Notice::TocUnsupported);
-    }
-    for cover in &covers {
-        notices.push(Notice::CoverSkipped {
-            path: cover.to_string_lossy().into_owned(),
-        });
-    }
-    let ignored: Vec<String> = remaining
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect();
-    if !ignored.is_empty() {
-        notices.push(Notice::InputsIgnored { paths: ignored });
-    }
-
-    let input_text = input.to_string_lossy().into_owned();
-
-    let lowered = input_text.to_ascii_lowercase();
-    if lowered.starts_with("http://") || lowered.starts_with("https://") {
-        return Err(Error::NetworkInput { url: input_text });
-    }
-
-    let source = if input_text == STREAM {
-        Source::Stdin
-    } else {
-        Source::File(PathBuf::from(strip_file_scheme(&input)))
-    };
-    let destination = if output.to_string_lossy() == STREAM {
-        Destination::Stdout
-    } else {
-        Destination::File(PathBuf::from(output))
-    };
-    Ok((source, destination, notices))
-}
-
-fn strip_file_scheme(input: &OsString) -> OsString {
-    let text = input.to_string_lossy();
-    text.strip_prefix("file://")
-        .map_or_else(|| input.clone(), |rest| OsString::from(rest.to_owned()))
 }

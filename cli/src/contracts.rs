@@ -1,10 +1,82 @@
 use std::path::PathBuf;
 
+pub(crate) const STREAM: &str = "-";
+
+pub(crate) const USER_STYLESHEET_TRANSLATION: &str = "uses at most one local UTF-8 user-origin sheet for body element rules \
+     (last value wins; empty clears); no URL/data/stdin, user @page/@font-face \
+     or band styling; selected local CSS is required and shares the caller-input byte ceiling; \
+     existing input/output safety refusals still apply";
+
+pub(crate) const EXTERNAL_LINKS_ENABLE: &str = "emits only supported absolute HTTP(S)/mailto body URI annotations; internal, relative and furniture links remain unavailable; validation diagnostics continue";
+pub(crate) const EXTERNAL_LINKS_DISABLE: &str = "omits URI annotations while retaining content, layout and link validation diagnostics; strict can still refuse those diagnostics";
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalLinkSelection {
+    #[default]
+    Absent,
+    Enabled,
+    Disabled,
+}
+impl ExternalLinkSelection {
+    #[must_use]
+    pub(crate) fn output(self) -> sole_htmltopdf::ExternalLinks {
+        match self {
+            Self::Absent | Self::Enabled => sole_htmltopdf::ExternalLinks::Enabled,
+            Self::Disabled => sole_htmltopdf::ExternalLinks::Disabled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserStylesheetForm {
+    Stdin,
+    Data,
+    Url,
+    FileUrl,
+}
+
+impl std::fmt::Display for UserStylesheetForm {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Stdin => "stylesheet stdin (-)",
+            Self::Data => "data URL",
+            Self::Url => "URL",
+            Self::FileUrl => "file URL",
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum UserStylesheetSelection {
+    Absent,
+    Cleared,
+    Local(PathBuf),
+    Unsupported(UserStylesheetForm),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub(crate) enum Source {
     Stdin,
     File(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sources {
+    pub(crate) first: Source,
+    pub(crate) rest: Vec<Source>,
+}
+
+impl Sources {
+    #[must_use = "iterate the selected source occurrences in order"]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Source> {
+        std::iter::once(&self.first).chain(self.rest.iter())
+    }
+
+    #[must_use]
+    pub(crate) fn is_many(&self) -> bool {
+        !self.rest.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,11 +100,14 @@ pub(crate) enum Orientation {
 #[non_exhaustive]
 pub(crate) struct Invocation {
     pub(crate) furniture: crate::furniture::Raw,
-    pub(crate) source: Source,
+    pub(crate) sources: Sources,
     pub(crate) destination: Destination,
+
+    pub(crate) protected_inputs: Vec<PathBuf>,
 
     pub(crate) allow_local_files: bool,
     pub(crate) stylesheets: Vec<PathBuf>,
+    pub(crate) user_stylesheet: Option<PathBuf>,
     pub(crate) asset_root: Option<PathBuf>,
 
     pub(crate) page_size: Option<String>,
@@ -49,12 +124,16 @@ pub(crate) struct Invocation {
     pub(crate) title: Option<String>,
 
     pub(crate) colours: sole_htmltopdf::Colours,
+    pub(crate) output_colours: sole_htmltopdf::OutputColours,
 
     pub(crate) zoom: Option<sole_htmltopdf::Zoom>,
+
+    pub(crate) device_dpi: Option<sole_htmltopdf::DeviceDpi>,
 
     pub(crate) medium: sole_htmltopdf::Medium,
 
     pub(crate) images: sole_htmltopdf::Images,
+    pub(crate) external_links: sole_htmltopdf::ExternalLinks,
 
     pub(crate) mode: sole_htmltopdf::RenderMode,
 
@@ -83,7 +162,9 @@ pub(crate) enum Notice {
         flag: &'static str,
     },
 
-    UnsupportedUserStylesheet,
+    UnsupportedUserStylesheetForm {
+        form: UserStylesheetForm,
+    },
 
     TocUnsupported,
 
@@ -98,10 +179,6 @@ pub(crate) enum Notice {
     BundleMemberMissing {
         member: &'static str,
     },
-
-    InputsIgnored {
-        paths: Vec<String>,
-    },
 }
 
 impl std::fmt::Display for Notice {
@@ -115,9 +192,11 @@ impl std::fmt::Display for Notice {
                 "{flag} is recognised but not implemented in this version; \
                  it was ignored and the document was rendered without it"
             ),
-            Self::UnsupportedUserStylesheet => write!(
+            Self::UnsupportedUserStylesheetForm { form } => write!(
                 formatter,
-                "--user-style-sheet is recognised but not implemented; use the modern repeatable --stylesheet flag for additional author CSS"
+                "--user-style-sheet {form} is not supported; pass a local UTF-8 \
+                 path instead (use ./ for a literal reserved-looking name); \
+                 this stylesheet was ignored"
             ),
             Self::TocUnsupported => write!(
                 formatter,
@@ -138,11 +217,6 @@ impl std::fmt::Display for Notice {
                 formatter,
                 "--quirks: {member} is part of the wkhtmltopdf 0.12.6 bundle \
                  but is not implemented in this version; it was not applied"
-            ),
-            Self::InputsIgnored { paths } => write!(
-                formatter,
-                "only the first input is rendered in this version; ignored: {}",
-                paths.join(", ")
             ),
         }
     }
@@ -183,6 +257,12 @@ pub(crate) enum Error {
         reason: &'static str,
     },
 
+    #[error("refusing output path {path:?}: it is also an input path; nothing was written")]
+    OutputIsInput { path: PathBuf },
+
+    #[error("cannot verify whether {path:?} aliases the output: {cause}; nothing was written")]
+    PathIdentityUnreadable { path: PathBuf, cause: String },
+
     #[error(
         "network input is not available in this version: {url}\n  \
          this build renders local files and stdin only"
@@ -192,7 +272,7 @@ pub(crate) enum Error {
     #[error("internal: {name} is declared implemented but was not applied")]
     UnhandledImplementedFlag { name: &'static str },
 
-    #[error("{count} option(s) were not implemented and --strict was given:\n  {details}")]
+    #[error("strict mode refused {count} loss report(s):\n  {details}")]
     StrictRefusal { count: usize, details: String },
 
     #[error("cannot read input {path}: {cause}")]
@@ -213,6 +293,13 @@ pub(crate) enum Error {
     #[error("cannot write output {path}: {cause}")]
     OutputUnwritable { path: String, cause: String },
 
+    #[error("{primary}; additionally could not remove temporary output {path}: {cleanup_cause}")]
+    TemporaryCleanupFailed {
+        path: String,
+        primary: String,
+        cleanup_cause: String,
+    },
+
     #[error("render failed: {0}")]
     Render(#[from] sole_htmltopdf::Error),
 }
@@ -227,6 +314,7 @@ impl Error {
             | Self::InvalidOptionEncoding { .. }
             | Self::InvalidValue { .. }
             | Self::RefusedOption { .. }
+            | Self::OutputIsInput { .. }
             | Self::StrictRefusal { .. }
             | Self::AssetRootMismatch { .. } => 2,
 
@@ -234,9 +322,27 @@ impl Error {
             | Self::InputDirectoryUnreadable { .. }
             | Self::AssetRootUnreadable { .. }
             | Self::OutputUnwritable { .. }
+            | Self::PathIdentityUnreadable { .. }
+            | Self::TemporaryCleanupFailed { .. }
             | Self::NetworkInput { .. }
             | Self::UnhandledImplementedFlag { .. }
             | Self::Render(_) => 1,
         }
     }
+}
+
+pub(crate) enum Request {
+    Help,
+
+    ExtendedHelp,
+    Version,
+    Render(Box<Invocation>, Vec<Notice>),
+}
+
+#[derive(Debug)]
+pub(crate) struct EndpointSelection {
+    pub(crate) sources: Sources,
+    pub(crate) destination: Destination,
+    pub(crate) notices: Vec<Notice>,
+    pub(crate) input_paths: Vec<PathBuf>,
 }

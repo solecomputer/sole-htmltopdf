@@ -11,10 +11,12 @@ mod precedence;
 mod specified;
 mod walk;
 
-pub(crate) use core::{cascade, cascade_with_author_sheets};
+pub(crate) use core::{
+    cascade_in_environment, cascade_with_borrowed_sheets, cascade_with_supplied_sheets,
+};
 
-use diagnostics::{Diagnostics, UNIMPLEMENTED_ATTRIBUTES};
+use diagnostics::{Diagnostics, UNIMPLEMENTED_ATTRIBUTES, undrawn_meaning};
 use initial::{INITIAL_FONT_SIZE, INITIAL_MARGIN};
 use precedence::ordered_declarations;
-use specified::{SpecifiedEdges, SpecifiedPaint, apply};
+use specified::{SpecifiedDisplay, SpecifiedEdges, SpecifiedPaint, apply};
 use walk::Walk;

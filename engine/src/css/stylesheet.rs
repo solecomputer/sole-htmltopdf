@@ -1,53 +1,97 @@
-use super::contracts::{Origin, Rule, Sheet};
+use super::contracts::{Origin, Parsed, Rule, Sheet, SheetSyntax, StylesheetContext};
 use super::declarations::parse_declarations;
-use super::scan::{matching_brace, without_comments};
-use crate::contracts::Evaluated;
+use super::scan::{find_raw_delimiter, matching_brace, matching_raw_brace, without_comments};
+use cssparser::{Parser, ParserInput, Token};
+use std::borrow::Cow;
 
-pub(crate) fn parse_sheet(source: &str, origin: Origin, medium: Evaluated) -> Sheet {
+#[allow(
+    clippy::too_many_lines,
+    reason = "one iterative frame walk keeps structural consumption and conditional admission together"
+)]
+pub(crate) fn parse_sheet(source: &str, context: &StylesheetContext) -> Sheet {
     let mut sheet = Sheet::default();
-    let source = without_comments(source);
+    let origin = context.origin();
+    let medium = context.environment();
+    let syntax = context.syntax();
+    let source = match syntax {
+        SheetSyntax::RetainedTypeOnly => Cow::Owned(without_comments(source)),
+        SheetSyntax::OriginalTypeOnly | SheetSyntax::OriginalResolution => Cow::Borrowed(source),
+    };
 
     let mut stack: Vec<Frame> = vec![Frame {
-        rest: source.as_str(),
+        rest: source.as_ref(),
         admitted: true,
     }];
 
     while let Some(frame) = stack.last_mut() {
-        let Some(open) = frame.rest.find('{') else {
-            stack.pop();
-            continue;
+        let chunk = if origin == Origin::User {
+            user_chunk(frame.rest)
+        } else {
+            retained_chunk(frame.rest, syntax)
         };
-        let (raw_prelude, tail) = frame.rest.split_at(open);
-        let prelude = raw_prelude.trim();
-
-        if let Some(semicolon) = raw_prelude.find(';') {
-            let (statement, _) = raw_prelude.split_at(semicolon);
-            if statement.trim_start().starts_with('@') {
-                sheet.refused_selectors.record(statement.trim());
-                frame.rest = frame
-                    .rest
-                    .get(semicolon.saturating_add(1)..)
-                    .unwrap_or_default();
+        let (raw_prelude, block, rest) = match chunk {
+            Chunk::Statement { prelude, rest } => {
+                if origin != Origin::User || frame.admitted {
+                    sheet.refused_selectors.record(prelude.trim());
+                }
+                frame.rest = rest;
                 continue;
             }
-        }
-
-        let Some(close) = matching_brace(tail) else {
-            sheet.unterminated = true;
-            stack.pop();
-            continue;
+            Chunk::Trailing(trailing) => {
+                let cleaned = without_comments(trailing);
+                if origin == Origin::User && frame.admitted && cleaned.trim_start().starts_with('@')
+                {
+                    sheet.refused_selectors.record(trailing.trim());
+                }
+                stack.pop();
+                continue;
+            }
+            Chunk::Unterminated => {
+                sheet.unterminated = true;
+                stack.pop();
+                continue;
+            }
+            Chunk::Block {
+                prelude,
+                body,
+                rest,
+            } => (prelude, body, rest),
         };
-        let block = tail.get(1..close).unwrap_or_default();
+        let cleaned = without_comments(raw_prelude);
+        let prelude = cleaned.trim();
         let admitted = frame.admitted;
-        frame.rest = tail.get(close + 1..).unwrap_or_default();
+        frame.rest = rest;
 
         if prelude.starts_with('@') {
+            if origin == Origin::User {
+                match user_at_rule(raw_prelude) {
+                    UserAtRule::Page => {
+                        if admitted {
+                            sheet.user_at_rules.record("@page");
+                        }
+                        continue;
+                    }
+                    UserAtRule::FontFace => {
+                        if admitted {
+                            sheet.user_at_rules.record("@font-face");
+                        }
+                        continue;
+                    }
+                    UserAtRule::Other => {
+                        if admitted {
+                            sheet.refused_selectors.record(raw_prelude.trim());
+                        }
+                        continue;
+                    }
+                    UserAtRule::Media => {}
+                }
+            }
             let name = prelude.trim_start_matches('@').trim();
             if name.eq_ignore_ascii_case("font-face") {
                 if !admitted {
                     continue;
                 }
-                append_font_face(&mut sheet, block);
+                append_font_face(&mut sheet, &without_comments(block));
                 continue;
             }
 
@@ -55,7 +99,7 @@ pub(crate) fn parse_sheet(source: &str, origin: Origin, medium: Evaluated) -> Sh
                 if !admitted {
                     continue;
                 }
-                append_page(&mut sheet, block);
+                append_page(&mut sheet, &without_comments(block));
                 continue;
             }
             if is_page_selector(name) {
@@ -69,14 +113,28 @@ pub(crate) fn parse_sheet(source: &str, origin: Origin, medium: Evaluated) -> Sh
                 .find(|c: char| c.is_whitespace() || c == '(')
                 .unwrap_or(name.len());
             let (head, list) = name.split_at(end);
-            if let Some(list) = head.eq_ignore_ascii_case("media").then_some(list) {
+            let media_list = match syntax {
+                SheetSyntax::OriginalResolution => {
+                    original_media_list(raw_prelude).map(Cow::Borrowed)
+                }
+                SheetSyntax::OriginalTypeOnly => original_media_list(raw_prelude)
+                    .map(|value| Cow::Owned(without_comments(value))),
+                SheetSyntax::RetainedTypeOnly => head
+                    .eq_ignore_ascii_case("media")
+                    .then_some(Cow::Borrowed(list)),
+            };
+            if let Some(list) = media_list {
                 let inner = admitted
                     && super::media::admits(
-                        list,
+                        list.as_ref(),
                         medium,
                         &mut sheet.media_unsupported,
                         &mut sheet.media_malformed,
                     ) == super::media::Admits::Yes;
+
+                if origin == Origin::User && !inner {
+                    continue;
+                }
                 if stack.len() >= MAX_GROUPING_DEPTH {
                     sheet.media_too_deep = sheet.media_too_deep.saturating_add(1);
                     continue;
@@ -96,21 +154,198 @@ pub(crate) fn parse_sheet(source: &str, origin: Origin, medium: Evaluated) -> Sh
             continue;
         }
 
-        match crate::selector::parse_list(prelude) {
-            Ok(selectors) => {
-                let parsed = parse_declarations(block);
-                sheet.unsupported.merge(&parsed.unsupported);
-                sheet.malformed.merge(&parsed.malformed);
-                sheet.rules.push(Rule {
-                    origin,
-                    selectors,
-                    declarations: parsed.declarations,
-                });
-            }
-            Err(()) => sheet.refused_selectors.record(prelude),
-        }
+        append_rule(&mut sheet, prelude, block, origin);
     }
     sheet
+}
+
+enum Chunk<'a> {
+    Block {
+        prelude: &'a str,
+        body: &'a str,
+        rest: &'a str,
+    },
+    Statement {
+        prelude: Cow<'a, str>,
+        rest: &'a str,
+    },
+    Trailing(&'a str),
+    Unterminated,
+}
+
+#[must_use]
+fn user_chunk(source: &str) -> Chunk<'_> {
+    let mut input = ParserInput::new(source);
+    let mut parser = Parser::new(&mut input);
+    let mut at_rule = None;
+    while let Ok(token) = parser.next_including_whitespace_and_comments() {
+        if !matches!(token, Token::WhiteSpace(_) | Token::Comment(_)) && at_rule.is_none() {
+            at_rule = Some(matches!(token, Token::AtKeyword(_) | Token::Delim('@')));
+        }
+
+        let statement = matches!(token, Token::Semicolon) && at_rule == Some(true);
+        let block = matches!(token, Token::CurlyBracketBlock);
+        if !statement && !block {
+            continue;
+        }
+        let end = parser.position().byte_index();
+
+        let Some(start) = end.checked_sub(1) else {
+            return Chunk::Unterminated;
+        };
+        let Some(prelude) = source.get(..start) else {
+            return Chunk::Unterminated;
+        };
+        if statement {
+            let Some(rest) = source.get(end..) else {
+                return Chunk::Unterminated;
+            };
+            return Chunk::Statement {
+                prelude: Cow::Borrowed(prelude),
+                rest,
+            };
+        }
+
+        let inner_end = parser.parse_nested_block::<_, _, ()>(|inner| {
+            while inner.next_including_whitespace_and_comments().is_ok() {}
+            Ok(inner.position().byte_index())
+        });
+        let Ok(inner_end) = inner_end else {
+            return Chunk::Unterminated;
+        };
+        let after = parser.position().byte_index();
+
+        if source.get(inner_end..after) != Some("}") {
+            return Chunk::Unterminated;
+        }
+        let (Some(body), Some(rest)) = (source.get(end..inner_end), source.get(after..)) else {
+            return Chunk::Unterminated;
+        };
+        return Chunk::Block {
+            prelude,
+            body,
+            rest,
+        };
+    }
+    Chunk::Trailing(source)
+}
+
+#[must_use]
+fn retained_chunk(source: &str, syntax: SheetSyntax) -> Chunk<'_> {
+    let open = match syntax {
+        SheetSyntax::RetainedTypeOnly => source.find('{'),
+        SheetSyntax::OriginalTypeOnly | SheetSyntax::OriginalResolution => {
+            find_raw_delimiter(source, '{')
+        }
+    };
+    let Some(open) = open else {
+        return Chunk::Trailing("");
+    };
+    let (prelude, tail) = source.split_at(open);
+    if let Some((statement, rest)) = statement_before_block(prelude, source, syntax) {
+        return Chunk::Statement {
+            prelude: Cow::Owned(statement),
+            rest,
+        };
+    }
+    let Some(close) = block_end(tail, syntax) else {
+        return Chunk::Unterminated;
+    };
+    let (Some(body), Some(rest)) = (tail.get(1..close), tail.get(close + 1..)) else {
+        return Chunk::Unterminated;
+    };
+    Chunk::Block {
+        prelude,
+        body,
+        rest,
+    }
+}
+
+#[must_use]
+fn block_end(source: &str, syntax: SheetSyntax) -> Option<usize> {
+    match syntax {
+        SheetSyntax::RetainedTypeOnly => matching_brace(source),
+        SheetSyntax::OriginalTypeOnly | SheetSyntax::OriginalResolution => {
+            matching_raw_brace(source)
+        }
+    }
+}
+
+#[must_use]
+fn statement_before_block<'a>(
+    prelude: &str,
+    source: &'a str,
+    syntax: SheetSyntax,
+) -> Option<(String, &'a str)> {
+    let semicolon = match syntax {
+        SheetSyntax::RetainedTypeOnly => prelude.find(';'),
+        SheetSyntax::OriginalTypeOnly | SheetSyntax::OriginalResolution => {
+            find_raw_delimiter(prelude, ';')
+        }
+    }?;
+    let (statement, _) = prelude.split_at(semicolon);
+    let statement = without_comments(statement);
+    if !statement.trim_start().starts_with('@') {
+        return None;
+    }
+    Some((
+        statement.trim().to_owned(),
+        source.get(semicolon.checked_add(1)?..)?,
+    ))
+}
+
+enum UserAtRule {
+    FontFace,
+    Media,
+    Other,
+    Page,
+}
+
+#[must_use]
+fn user_at_rule(source: &str) -> UserAtRule {
+    let mut input = ParserInput::new(source);
+    let mut parser = Parser::new(&mut input);
+    match parser.next() {
+        Ok(Token::AtKeyword(name)) if name.eq_ignore_ascii_case("page") => UserAtRule::Page,
+        Ok(Token::AtKeyword(name)) if name.eq_ignore_ascii_case("font-face") => {
+            UserAtRule::FontFace
+        }
+        Ok(Token::AtKeyword(name)) if name.eq_ignore_ascii_case("media") => UserAtRule::Media,
+
+        _ => UserAtRule::Other,
+    }
+}
+
+fn append_rule(sheet: &mut Sheet, prelude: &str, block: &str, origin: Origin) {
+    match crate::selector::parse_list(prelude) {
+        Ok(selectors) => {
+            let Parsed {
+                declarations,
+                unsupported,
+                malformed,
+                translated,
+            } = parse_declarations(&without_comments(block));
+            sheet.unsupported.merge(&unsupported);
+            sheet.malformed.merge(&malformed);
+            sheet.translated.merge(&translated);
+            sheet.rules.push(Rule {
+                origin,
+                selectors,
+                declarations,
+            });
+        }
+        Err(()) => sheet.refused_selectors.record(prelude),
+    }
+}
+
+#[must_use]
+fn original_media_list(source: &str) -> Option<&str> {
+    let mut input = ParserInput::new(source);
+    let mut parser = Parser::new(&mut input);
+    if !matches!(parser.next(), Ok(Token::AtKeyword(name)) if name.eq_ignore_ascii_case("media")) {
+        return None;
+    }
+    source.get(parser.position().byte_index()..)
 }
 
 fn append_font_face(sheet: &mut Sheet, block: &str) {

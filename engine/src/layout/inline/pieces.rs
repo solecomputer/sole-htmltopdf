@@ -1,8 +1,7 @@
-use super::Token;
+use super::contracts::{Piece, Token};
 
-pub(super) type Piece = (usize, String, Option<crate::font::PositionedRun>, f32);
-
-pub(super) fn assemble(line: &[&Token]) -> Vec<Piece> {
+#[must_use]
+pub(crate) fn assemble(line: &[&Token]) -> Vec<Piece> {
     let mut pieces = Vec::new();
     for (position, token) in line.iter().enumerate() {
         if position > 0 && token.space_before {
@@ -29,19 +28,24 @@ fn append(
     pieces: &mut Vec<Piece>,
     run: usize,
     text: &str,
-    positioned: Option<crate::font::PositionedRun>,
+    positioned: Option<crate::contracts::PositionedRun>,
     width: f32,
 ) {
-    if let Some((last_run, last_text, last_positioned, last_width)) = pieces.last_mut()
-        && *last_run == run
-        && last_positioned.is_some() == positioned.is_some()
+    if let Some(last) = pieces.last_mut()
+        && last.run == run
+        && last.positioned.is_some() == positioned.is_some()
     {
-        last_text.push_str(text);
-        *last_width += width;
-        if let (Some(existing), Some(next)) = (last_positioned, positioned) {
+        last.text.push_str(text);
+        last.width += width;
+        if let (Some(existing), Some(next)) = (&mut last.positioned, positioned) {
             existing.append(next);
         }
     } else {
-        pieces.push((run, text.to_owned(), positioned, width));
+        pieces.push(Piece {
+            run,
+            text: text.to_owned(),
+            positioned,
+            width,
+        });
     }
 }

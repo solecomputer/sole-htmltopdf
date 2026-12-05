@@ -3,7 +3,7 @@ use crate::contracts::{
     PlacedFragment, PlacedRect, Warning,
 };
 
-const MAX_PAGES: usize = 100_000;
+pub(crate) const MAX_PAGES: usize = 100_000;
 
 struct PlacedPage {
     bands: Vec<PlacedRect>,
@@ -303,12 +303,51 @@ fn push_fragment_sides(
     Ok(())
 }
 
+#[must_use = "pagination failures must be handled"]
 pub(crate) fn paginate(
     tree: FragmentTree,
     page_size: PageSize,
     page_margin: Edges,
     usable: crate::contracts::UsableHeight,
     warnings: &mut Vec<Warning>,
+) -> Result<Pages, Error> {
+    let mut allowance =
+        crate::contracts::Allowance::<crate::contracts::JobPages>::new(crate::contracts::MAX_PAGES);
+    paginate_budgeted(
+        tree,
+        page_size,
+        page_margin,
+        usable,
+        warnings,
+        &mut allowance,
+    )
+}
+
+#[must_use = "a shared page limit must be handled"]
+pub(crate) fn paginate_budgeted(
+    tree: FragmentTree,
+    page_size: PageSize,
+    page_margin: Edges,
+    usable: crate::contracts::UsableHeight,
+    warnings: &mut Vec<Warning>,
+    allowance: &mut crate::contracts::Allowance<crate::contracts::JobPages>,
+) -> Result<Pages, Error> {
+    let room = allowance.remaining();
+    if room == 0 {
+        return Err(Error::PageLimitExceeded { limit: 0 });
+    }
+    let pages = paginate_bounded(tree, page_size, page_margin, usable, warnings, room)?;
+    allowance.debit(pages.pages.len());
+    Ok(pages)
+}
+
+fn paginate_bounded(
+    tree: FragmentTree,
+    page_size: PageSize,
+    page_margin: Edges,
+    usable: crate::contracts::UsableHeight,
+    warnings: &mut Vec<Warning>,
+    page_limit: usize,
 ) -> Result<Pages, Error> {
     let top = page_margin.top.get();
 
@@ -391,8 +430,8 @@ pub(crate) fn paginate(
         {
             break;
         }
-        if pages.len() >= MAX_PAGES {
-            return Err(Error::PageLimitExceeded { limit: MAX_PAGES });
+        if pages.len() >= page_limit {
+            return Err(Error::PageLimitExceeded { limit: page_limit });
         }
     }
 

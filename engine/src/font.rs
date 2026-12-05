@@ -1,3 +1,4 @@
+use crate::contracts::ShapingBudget;
 use read_fonts::TableProvider;
 use unicode_script::UnicodeScript;
 use unicode_segmentation::UnicodeSegmentation;
@@ -36,6 +37,7 @@ pub(crate) struct AuthoredFace {
     y_min: i16,
     y_max: i16,
     shaping: std::sync::Arc<std::sync::Mutex<ShapingState>>,
+    shaping_budget: std::sync::Arc<std::sync::Mutex<ShapingBudget>>,
 }
 
 impl PartialEq for AuthoredFace {
@@ -52,6 +54,10 @@ pub struct PositionedRun {
     pub(crate) advance: f32,
     pub(crate) ink_above: f32,
     pub(crate) ink_below: f32,
+    pub(crate) selection_above: f32,
+    pub(crate) selection_below: f32,
+    pub(crate) selection_left: f32,
+    pub(crate) selection_right: f32,
 }
 
 impl PositionedRun {
@@ -63,15 +69,25 @@ impl PositionedRun {
         }
         self.source.push_str(&next.source);
         self.glyphs.extend(next.glyphs);
+        self.selection_left = self.selection_left.min(self.advance + next.selection_left);
+        self.selection_right = self
+            .selection_right
+            .max(self.advance + next.selection_right);
         self.advance += next.advance;
         self.ink_above = self.ink_above.max(next.ink_above);
         self.ink_below = self.ink_below.max(next.ink_below);
+        self.selection_above = self.selection_above.max(next.selection_above);
+        self.selection_below = self.selection_below.max(next.selection_below);
     }
 
     pub(crate) fn scaled(mut self, factor: f32) -> Self {
         self.advance *= factor;
         self.ink_above *= factor;
         self.ink_below *= factor;
+        self.selection_above *= factor;
+        self.selection_below *= factor;
+        self.selection_left *= factor;
+        self.selection_right *= factor;
         for glyph in &mut self.glyphs {
             glyph.x_advance *= factor;
             glyph.x_offset *= factor;
@@ -96,6 +112,7 @@ pub(crate) struct FontTable {
     attempts: usize,
     accepted_bytes: usize,
     shaping: std::sync::Arc<std::sync::Mutex<ShapingState>>,
+    shaping_budget: std::sync::Arc<std::sync::Mutex<ShapingBudget>>,
 }
 
 impl Default for FontTable {
@@ -105,21 +122,19 @@ impl Default for FontTable {
             attempts: 0,
             accepted_bytes: 0,
             shaping: std::sync::Arc::new(std::sync::Mutex::new(ShapingState::default())),
+            shaping_budget: std::sync::Arc::new(std::sync::Mutex::new(ShapingBudget::default())),
         }
     }
 }
 
 #[derive(Debug, Default)]
 struct ShapingState {
-    calls: usize,
-    scalars: usize,
-    operations: u64,
-    capacity_units: u64,
-    retained_glyphs: usize,
     cache: std::collections::BTreeMap<(usize, u32, String), PositionedRun>,
     refused_keys: std::collections::BTreeSet<(usize, u32, String)>,
     refused: usize,
     first_refused: Option<String>,
+    bounds_refused: usize,
+    first_bounds_refused: Option<String>,
     context_splits: usize,
     first_split: Option<String>,
     oversized_graphemes: usize,
@@ -160,13 +175,24 @@ impl FontTable {
         host: &dyn crate::contracts::RenderHost,
         warnings: &mut Vec<crate::contracts::Warning>,
     ) -> Self {
-        let mut table = Self::default();
+        let mut allowance = crate::contracts::FontAllowance::default();
+        Self::acquire_budgeted(requests, host, warnings, &mut allowance)
+    }
+
+    #[must_use]
+    pub(crate) fn acquire_budgeted(
+        requests: Vec<FaceRequest>,
+        host: &dyn crate::contracts::RenderHost,
+        warnings: &mut Vec<crate::contracts::Warning>,
+        allowance: &mut crate::contracts::FontAllowance,
+    ) -> Self {
+        let mut table = Self::with_allowance(allowance);
         let mut refused = Refusals::default();
         let mut face_limit = false;
         let mut attempt_limit = false;
         let mut byte_limit = false;
         for request in requests {
-            if table.entries.len() >= MAX_FACES {
+            if allowance.faces.saturating_add(table.entries.len()) >= MAX_FACES {
                 face_limit = true;
                 refused.record(format!(
                     "{}: the {MAX_FACES}-face limit was reached",
@@ -253,8 +279,21 @@ impl FontTable {
                     .push(crate::contracts::Warning::AuthoredFontResourceLimit { kind, maximum });
             }
         }
+        allowance.faces = allowance.faces.saturating_add(table.entries.len());
+        allowance.attempts = table.attempts;
+        allowance.accepted_bytes = table.accepted_bytes;
         debug_assert!(table.invariants_hold());
         table
+    }
+
+    #[must_use]
+    fn with_allowance(allowance: &crate::contracts::FontAllowance) -> Self {
+        Self {
+            attempts: allowance.attempts,
+            accepted_bytes: allowance.accepted_bytes,
+            shaping_budget: std::sync::Arc::clone(&allowance.shaping),
+            ..Self::default()
+        }
     }
 
     fn acquire_source(
@@ -297,7 +336,7 @@ impl FontTable {
                         "no base exists for this relative font path; provide an explicit asset root",
                     )
                 })?;
-                let path = crate::core::confine(base, value).ok_or_else(|| {
+                let path = crate::contracts::confine(base, value).ok_or_else(|| {
                     SourceRefusal::other("the font path leaves its stylesheet base")
                 })?;
                 host.read_file(&path, room, crate::contracts::Requester::Document)
@@ -372,11 +411,11 @@ impl FontTable {
                     y_min: entry.y_min,
                     y_max: entry.y_max,
                     shaping: self.shaping.clone(),
+                    shaping_budget: std::sync::Arc::clone(&self.shaping_budget),
                 })
         })
     }
 
-    #[allow(dead_code)]
     pub(crate) fn entry(&self, id: FontId) -> Option<&FaceEntry> {
         self.entries.get(id.0)
     }
@@ -391,6 +430,14 @@ impl FontTable {
                 count: state.refused,
                 reason: "the document shaping budget was exhausted",
                 first: state.first_refused.clone().unwrap_or_default(),
+            });
+        }
+        if state.bounds_refused > 0 {
+            warnings.push(crate::contracts::Warning::AuthoredTextRefused {
+                count: state.bounds_refused,
+                reason: "a shaped glyph selection outline could not be verified",
+
+                first: state.first_bounds_refused.clone().unwrap_or_default(),
             });
         }
         if state.context_splits > 0 {
@@ -470,6 +517,7 @@ impl AuthoredFace {
 
     fn shape_part(&self, text: &str, size: f32) -> Option<PositionedRun> {
         let key = (self.id.0, size.to_bits(), text.to_owned());
+        let capacity;
         {
             let mut state = self.shaping.lock().ok()?;
             if let Some(positioned) = state.cache.get(&key) {
@@ -483,23 +531,24 @@ impl AuthoredFace {
                 .unwrap_or(u64::MAX)
                 .saturating_mul(4_096)
                 .max(65_536);
-            let capacity = u64::try_from(scalars)
+            capacity = u64::try_from(scalars)
                 .unwrap_or(u64::MAX)
                 .saturating_mul(256)
                 .max(65_536);
-            let admitted = state.calls < MAX_SHAPING_CALLS
-                && state.scalars.saturating_add(scalars) <= MAX_SHAPING_SCALARS
-                && state.operations.saturating_add(operations) <= MAX_SHAPING_OPERATIONS
-                && state.capacity_units.saturating_add(capacity) <= MAX_SHAPING_CAPACITY_UNITS;
+            let mut budget = self.shaping_budget.lock().ok()?;
+            let admitted = budget.calls < MAX_SHAPING_CALLS
+                && budget.scalars.saturating_add(scalars) <= MAX_SHAPING_SCALARS
+                && budget.operations.saturating_add(operations) <= MAX_SHAPING_OPERATIONS
+                && budget.capacity_units.saturating_add(capacity) <= MAX_SHAPING_CAPACITY_UNITS;
             if !admitted {
                 state.refused_keys.insert(key.clone());
                 state.record_refusal(text);
                 return None;
             }
-            state.calls = state.calls.saturating_add(1);
-            state.scalars = state.scalars.saturating_add(scalars);
-            state.operations = state.operations.saturating_add(operations);
-            state.capacity_units = state.capacity_units.saturating_add(capacity);
+            budget.calls = budget.calls.saturating_add(1);
+            budget.scalars = budget.scalars.saturating_add(scalars);
+            budget.operations = budget.operations.saturating_add(operations);
+            budget.capacity_units = budget.capacity_units.saturating_add(capacity);
         }
         let font = harfrust::FontRef::new(&self.bytes).ok()?;
         let data = harfrust::ShaperData::new(&font);
@@ -527,6 +576,12 @@ impl AuthoredFace {
                 })
             })
             .collect::<Option<Vec<_>>>()?;
+        let Some(selection) = self.selection_extent(&glyphs, size, capacity) else {
+            let mut state = self.shaping.lock().ok()?;
+            state.refused_keys.insert(key);
+            state.record_bounds_refusal(text);
+            return None;
+        };
         let positioned = PositionedRun {
             face: self.id,
             source: text.to_owned(),
@@ -534,9 +589,14 @@ impl AuthoredFace {
             advance,
             ink_above: self.ink_extent(size).0,
             ink_below: self.ink_extent(size).1,
+            selection_above: selection.above(),
+            selection_below: selection.below(),
+            selection_left: selection.left(),
+            selection_right: selection.right(),
         };
         let mut state = self.shaping.lock().ok()?;
-        if state
+        let mut budget = self.shaping_budget.lock().ok()?;
+        if budget
             .retained_glyphs
             .saturating_add(positioned.glyphs.len())
             > MAX_RETAINED_GLYPHS
@@ -545,11 +605,30 @@ impl AuthoredFace {
             state.record_refusal(text);
             return None;
         }
-        state.retained_glyphs = state
+        budget.retained_glyphs = budget
             .retained_glyphs
             .saturating_add(positioned.glyphs.len());
         state.cache.insert(key, positioned.clone());
         Some(positioned)
+    }
+
+    #[must_use]
+    fn selection_extent(
+        &self,
+        glyphs: &[PositionedGlyph],
+        size: f32,
+        capacity: u64,
+    ) -> Option<crate::contracts::SelectionBounds> {
+        let scale = size / f32::from(self.units_per_em);
+        let cell = crate::contracts::SelectionBounds::try_new(
+            f32::from(self.ascent) * scale,
+            f32::from(self.descent).abs() * scale,
+            0.0,
+            0.0,
+        )?;
+        let bounds =
+            crate::contracts::selection_bounds(&self.bytes, glyphs, scale, &cell, capacity)?;
+        Some(bounds)
     }
 
     pub(crate) fn baseline_offset(&self, size: f32, line_height: f32) -> f32 {
@@ -569,6 +648,13 @@ impl AuthoredFace {
 }
 
 impl ShapingState {
+    fn record_bounds_refusal(&mut self, text: &str) {
+        self.bounds_refused = self.bounds_refused.saturating_add(1);
+        if self.first_bounds_refused.is_none() {
+            self.first_bounds_refused = Some(text.chars().take(80).collect());
+        }
+    }
+
     fn record_refusal(&mut self, text: &str) {
         self.refused = self.refused.saturating_add(1);
         if self.first_refused.is_none() {

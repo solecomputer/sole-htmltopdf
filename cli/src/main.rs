@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
-mod args;
 mod contracts;
 mod core;
+mod destination;
+mod endpoints;
 mod flags;
 mod furniture;
 mod host;
+mod invocation;
 
 use std::process::ExitCode;
 

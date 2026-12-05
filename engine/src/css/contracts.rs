@@ -21,6 +21,8 @@ pub(crate) enum Property {
     Width(crate::contracts::Width),
     BoxSizing(crate::contracts::BoxSizing),
     DisplayNone,
+
+    DisplayListItem,
     Display(crate::contracts::Display),
     FlexContainer(FlexContainerUpdate),
     FlexItem(FlexItemUpdate),
@@ -132,7 +134,88 @@ impl Sampled {
 pub(crate) enum Origin {
     UserAgent,
 
+    User,
+
     Author,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SheetSyntax {
+    RetainedTypeOnly,
+    OriginalTypeOnly,
+    OriginalResolution,
+}
+
+#[derive(Debug)]
+enum SheetPolicy {
+    RetainedUserAgent,
+    RetainedAuthor,
+    OriginalUser,
+    ModernUserAgent,
+    ModernAuthor,
+    ModernUser,
+}
+
+#[derive(Debug)]
+pub(crate) struct StylesheetContext {
+    environment: crate::contracts::MediaEnvironment,
+    policy: SheetPolicy,
+}
+
+impl StylesheetContext {
+    #[must_use]
+    pub(crate) const fn new(
+        origin: Origin,
+        environment: crate::contracts::MediaEnvironment,
+    ) -> Self {
+        use crate::contracts::MediaResolution;
+        let policy = match (origin, environment.resolution) {
+            (Origin::UserAgent, MediaResolution::Unsupported) => SheetPolicy::RetainedUserAgent,
+            (Origin::Author, MediaResolution::Unsupported) => SheetPolicy::RetainedAuthor,
+            (Origin::User, MediaResolution::Unsupported) => SheetPolicy::OriginalUser,
+            (
+                Origin::UserAgent,
+                MediaResolution::NativeInfinite | MediaResolution::Device { .. },
+            ) => SheetPolicy::ModernUserAgent,
+            (Origin::Author, MediaResolution::NativeInfinite | MediaResolution::Device { .. }) => {
+                SheetPolicy::ModernAuthor
+            }
+            (Origin::User, MediaResolution::NativeInfinite | MediaResolution::Device { .. }) => {
+                SheetPolicy::ModernUser
+            }
+        };
+        Self {
+            environment,
+            policy,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn environment(&self) -> crate::contracts::MediaEnvironment {
+        self.environment
+    }
+
+    #[must_use]
+    pub(crate) const fn origin(&self) -> Origin {
+        match self.policy {
+            SheetPolicy::RetainedUserAgent | SheetPolicy::ModernUserAgent => Origin::UserAgent,
+            SheetPolicy::RetainedAuthor | SheetPolicy::ModernAuthor => Origin::Author,
+            SheetPolicy::OriginalUser | SheetPolicy::ModernUser => Origin::User,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn syntax(&self) -> SheetSyntax {
+        match self.policy {
+            SheetPolicy::RetainedUserAgent | SheetPolicy::RetainedAuthor => {
+                SheetSyntax::RetainedTypeOnly
+            }
+            SheetPolicy::OriginalUser => SheetSyntax::OriginalTypeOnly,
+            SheetPolicy::ModernUserAgent | SheetPolicy::ModernAuthor | SheetPolicy::ModernUser => {
+                SheetSyntax::OriginalResolution
+            }
+        }
+    }
 }
 
 pub(crate) struct Rule {
@@ -145,6 +228,8 @@ pub(crate) struct Rule {
 pub(crate) struct Sheet {
     pub(crate) rules: Vec<Rule>,
     pub(crate) font_faces: Vec<super::font_face::FaceRule>,
+
+    pub(crate) user_at_rules: Sampled,
     pub(crate) unsupported: Sampled,
     pub(crate) malformed: Sampled,
 
@@ -161,4 +246,13 @@ pub(crate) struct Sheet {
     pub(crate) media_malformed: Sampled,
 
     pub(crate) media_too_deep: usize,
+
+    pub(crate) translated: Sampled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaValue {
+    Known(bool),
+    Unsupported,
+    Malformed,
 }

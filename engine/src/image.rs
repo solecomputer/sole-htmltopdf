@@ -458,7 +458,7 @@ fn read_sof(data: &[u8]) -> Result<Frame, Error> {
     };
 
     let labelled_rgb = colour == ColourSpace::Rgb
-        && [b'R', b'G', b'B']
+        && b"RGB"
             .iter()
             .enumerate()
             .all(|(index, wanted)| byte(6 + index * 3).is_ok_and(|found| found == *wanted));

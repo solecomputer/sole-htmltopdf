@@ -1,10 +1,23 @@
 pub(crate) fn matching_brace(tail: &str) -> Option<usize> {
+    block_end(tail, false)
+}
+
+#[must_use]
+pub(crate) fn matching_raw_brace(tail: &str) -> Option<usize> {
+    block_end(tail, true)
+}
+
+#[must_use]
+fn block_end(tail: &str, raw_escapes: bool) -> Option<usize> {
     let mut depth = 0_usize;
     let mut state = State::Code;
     let mut bytes = tail.char_indices().peekable();
     while let Some((index, character)) = bytes.next() {
         match state {
             State::Code => match character {
+                '\\' if raw_escapes => {
+                    bytes.next();
+                }
                 '"' => state = State::Quoted('"'),
                 '\'' => state = State::Quoted('\''),
                 '/' if bytes.peek().is_some_and(|(_, next)| *next == '*') => {
@@ -41,11 +54,25 @@ pub(crate) fn matching_brace(tail: &str) -> Option<usize> {
 }
 
 pub(crate) fn find_outside_strings(text: &str, needle: char) -> Option<usize> {
+    delimiter(text, needle, false)
+}
+
+#[must_use]
+pub(crate) fn find_raw_delimiter(text: &str, needle: char) -> Option<usize> {
+    delimiter(text, needle, true)
+}
+
+#[must_use]
+fn delimiter(text: &str, needle: char, raw_escapes: bool) -> Option<usize> {
     let mut state = State::Code;
     let mut characters = text.char_indices().peekable();
     while let Some((index, character)) = characters.next() {
         match state {
             State::Code => {
+                if raw_escapes && character == '\\' {
+                    characters.next();
+                    continue;
+                }
                 if character == needle {
                     return Some(index);
                 }
@@ -130,4 +157,53 @@ enum State {
     Code,
     Quoted(char),
     Comment,
+}
+
+#[must_use]
+pub(crate) fn balanced_parentheses(source: &str) -> bool {
+    let mut depth = 0_usize;
+    let mut state = State::Code;
+    let mut characters = source.chars().peekable();
+    while let Some(character) = characters.next() {
+        match state {
+            State::Code => match character {
+                '\\' => {
+                    characters.next();
+                }
+                '"' | '\'' => state = State::Quoted(character),
+                '/' if characters.peek() == Some(&'*') => {
+                    characters.next();
+                    state = State::Comment;
+                }
+                '(' => {
+                    let Some(next) = depth.checked_add(1) else {
+                        return false;
+                    };
+                    depth = next;
+                }
+                ')' => {
+                    let Some(next) = depth.checked_sub(1) else {
+                        return false;
+                    };
+                    depth = next;
+                }
+                _ => {}
+            },
+            State::Quoted(quote) => match character {
+                '\\' => {
+                    characters.next();
+                }
+                other if other == quote => state = State::Code,
+                other if ends_a_bad_string(other) => return false,
+                _ => {}
+            },
+            State::Comment => {
+                if character == '*' && characters.peek() == Some(&'/') {
+                    characters.next();
+                    state = State::Code;
+                }
+            }
+        }
+    }
+    depth == 0 && !matches!(state, State::Quoted(_))
 }

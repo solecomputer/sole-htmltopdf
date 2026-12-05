@@ -90,10 +90,19 @@ blockquote { margin: 1em 40pt }
 
 
 html, body, div, p, h1, h2, h3, h4, h5, h6,
-ul, ol, li, dl, dt, dd, blockquote, pre, hr,
+ul, ol, dl, dt, dd, blockquote, pre, hr,
 form, fieldset,
 header, footer, section, article, aside, nav, main,
 figure, figcaption, address { display: block }
+
+
+
+
+
+
+
+
+li { display: list-item }
 
 
 
@@ -137,3 +146,23 @@ th { font-weight: bold }
 
 caption { display: block }
 colgroup, col { display: none }
+
+
+
+
+
+
+
+
+
+[hidden], dialog:not([open]), datalist { display: none }
+
+
+
+
+
+
+
+
+
+hr { border-top: 1px solid gray; margin: 0.5em 0 }

@@ -1,3 +1,5 @@
+use crate::contracts::{EXTERNAL_LINKS_DISABLE, EXTERNAL_LINKS_ENABLE};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Value {
     None,
@@ -28,6 +30,8 @@ pub(crate) enum Disposition {
         modern: &'static str,
         emulation: &'static str,
     },
+
+    FinalTranslation(&'static str),
 
     Refused(&'static str),
 }
@@ -134,7 +138,10 @@ pub(crate) const FLAGS: &[Flag] = &[
         long: "--dpi",
         short: Some('d'),
         value: Value::One("dpi"),
-        disposition: Disposition::Unsupported,
+        disposition: Disposition::ModeDependent {
+            modern: "declares intended-device density for CSS resolution queries; CSS lengths, image samples and PDF vector precision are unchanged; prefixed ratios remain unsupported",
+            emulation: "legacy DPI mapping is not implemented",
+        },
     },
     Flag {
         long: "--extended-help",
@@ -146,7 +153,9 @@ pub(crate) const FLAGS: &[Flag] = &[
         long: "--grayscale",
         short: Some('g'),
         value: Value::None,
-        disposition: Disposition::Unsupported,
+        disposition: Disposition::Translated(
+            "only as partial grayscale; RGB images stay in colour; colours with equal gray tones can merge; --quirks uses the same rule",
+        ),
     },
     Flag {
         long: "--help",
@@ -417,13 +426,13 @@ pub(crate) const FLAGS: &[Flag] = &[
         long: "--disable-external-links",
         short: None,
         value: Value::None,
-        disposition: Disposition::Unsupported,
+        disposition: Disposition::FinalTranslation(EXTERNAL_LINKS_DISABLE),
     },
     Flag {
         long: "--enable-external-links",
         short: None,
         value: Value::None,
-        disposition: Disposition::Unsupported,
+        disposition: Disposition::FinalTranslation(EXTERNAL_LINKS_ENABLE),
     },
     Flag {
         long: "--disable-forms",
@@ -666,7 +675,7 @@ pub(crate) const FLAGS: &[Flag] = &[
         long: "--user-style-sheet",
         short: None,
         value: Value::One("path"),
-        disposition: Disposition::Unsupported,
+        disposition: Disposition::Translated(crate::contracts::USER_STYLESHEET_TRANSLATION),
     },
     Flag {
         long: "--username",

@@ -29,6 +29,8 @@ pub enum SheetRef {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct Dom {
+    pub(crate) parser_nodes_seen: usize,
+
     pub doctype: Option<Doctype>,
 
     pub html_quirks: HtmlQuirksMode,

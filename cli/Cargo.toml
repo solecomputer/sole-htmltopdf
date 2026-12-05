@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
-description = "Dual-mode HTML-to-PDF in Rust with wkhtmltopdf 0.12.6 command-line compatibility."
+description = "Dual-mode HTML-to-PDF in Rust that recognises wkhtmltopdf 0.12.6 option grammar."
 keywords = ["pdf", "html", "wkhtmltopdf", "html-to-pdf", "html2pdf"]
 categories = ["command-line-utilities", "rendering", "text-processing"]
 readme = "README.md"
@@ -18,8 +18,11 @@ name = "sole-htmltopdf"
 path = "src/main.rs"
 
 [dependencies]
-sole-htmltopdf-engine = { path = "../engine", version = "0.0.1" }
+sole-htmltopdf-engine = { path = "../engine", version = "0.0.2" }
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+same-file = "1"
 
 [lints]
 workspace = true
