@@ -21,6 +21,8 @@ pub(crate) enum FaceSource {
 
 pub(crate) enum ParsedFace {
     Rule(FaceRule, Vec<String>),
+
+    Range(FaceRule, FaceRule, Vec<String>),
     Malformed,
     Unsupported(String),
 }
@@ -47,22 +49,68 @@ pub(crate) fn parse(block: &str) -> ParsedFace {
                 .unwrap_or_else(|| "@font-face src".to_owned()),
         );
     }
-    ParsedFace::Rule(
-        FaceRule {
-            family,
-            sources,
-            weight: collector.weight.unwrap_or(FontWeight::Normal),
-            style: collector.style.unwrap_or(FontStyle::Normal),
-        },
-        collector.unsupported,
-    )
+    let style = collector.style.unwrap_or(FontStyle::Normal);
+    let face = |weight| FaceRule {
+        family: family.clone(),
+        sources: sources.clone(),
+        weight,
+        style,
+    };
+    match collector.weight.unwrap_or(Weights::One(FontWeight::Normal)) {
+        Weights::One(weight) => ParsedFace::Rule(face(weight), collector.unsupported),
+        Weights::Both => ParsedFace::Range(
+            face(FontWeight::Normal),
+            face(FontWeight::Bold),
+            collector.unsupported,
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Weights {
+    One(FontWeight),
+    Both,
+}
+
+fn weight_value(parser: &mut cssparser::Parser<'_, '_>) -> Option<f32> {
+    let token = parser.next().ok()?;
+    if let cssparser::Token::Number { value, .. } = token {
+        return (1.0..=1000.0).contains(value).then_some(*value);
+    }
+    let cssparser::Token::Ident(word) = token else {
+        return None;
+    };
+    if word.eq_ignore_ascii_case("normal") {
+        Some(400.0)
+    } else {
+        word.eq_ignore_ascii_case("bold").then_some(700.0)
+    }
+}
+
+fn weights(parser: &mut cssparser::Parser<'_, '_>) -> Option<Weights> {
+    let low = weight_value(parser)?;
+    let high = if parser.is_exhausted() {
+        low
+    } else {
+        weight_value(parser)?
+    };
+    if !parser.is_exhausted() {
+        return None;
+    }
+    let holds = |weight| (low..=high).contains(&weight);
+    match (holds(400.0), holds(700.0)) {
+        (true, true) => Some(Weights::Both),
+        (true, false) => Some(Weights::One(FontWeight::Normal)),
+        (false, true) => Some(Weights::One(FontWeight::Bold)),
+        (false, false) => None,
+    }
 }
 
 #[derive(Default)]
 struct Collector {
     family: Option<String>,
     sources: Option<Vec<FaceSource>>,
-    weight: Option<FontWeight>,
+    weight: Option<Weights>,
     style: Option<FontStyle>,
     unsupported: Vec<String>,
 }
@@ -95,27 +143,12 @@ impl<'i> DeclarationParser<'i> for Collector {
                 self.sources = Some(sources);
             }
             "font-weight" => {
-                let weight = parser
-                    .try_parse(|input| input.expect_ident().map(|value| value.to_ascii_lowercase()))
-                    .map_or_else(
-                        |_| parser.expect_integer().map(|value| value.to_string()),
-                        Ok,
-                    )
-                    .map_err(basic)?;
-                if !parser.is_exhausted() {
+                self.weight = weights(parser);
+                if self.weight.is_none() {
                     self.unsupported
-                        .push("@font-face font-weight range".to_owned());
+                        .push("@font-face font-weight value".to_owned());
                     while parser.next().is_ok() {}
                 }
-                self.weight = match weight.as_str() {
-                    "normal" | "400" => Some(FontWeight::Normal),
-                    "bold" | "700" => Some(FontWeight::Bold),
-                    _ => {
-                        self.unsupported
-                            .push(format!("@font-face font-weight: {weight}"));
-                        None
-                    }
-                };
             }
             "font-style" => {
                 let style = parser

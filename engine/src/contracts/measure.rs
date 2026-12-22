@@ -83,6 +83,10 @@ impl PageSize {
         Self::try_new(mm_to_points(width_mm), mm_to_points(height_mm))
     }
 
+    pub(crate) fn from_millimetres(width: f32, height: f32) -> Result<Self, Error> {
+        Self::try_new(mm_to_points(width), mm_to_points(height))
+    }
+
     #[must_use]
     pub const fn landscape(self) -> Self {
         Self {

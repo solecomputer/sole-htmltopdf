@@ -14,27 +14,53 @@ impl AssetId {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SourceKey {
+    base: Option<std::path::PathBuf>,
+    src: String,
+}
+
+impl SourceKey {
+    #[must_use]
+    fn of(src: &str, base: Option<&std::path::Path>) -> Self {
+        Self {
+            base: base.map(std::path::Path::to_path_buf),
+            src: src.to_owned(),
+        }
+    }
+
+    #[must_use]
+    fn is(&self, src: &str, base: Option<&std::path::Path>) -> bool {
+        self.src == src && self.base.as_deref() == base
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Assets {
     pub(crate) fonts: crate::font::FontTable,
     entries: Vec<crate::image::Embeddable>,
 
-    by_source: Vec<(String, AssetId)>,
+    by_source: Vec<(SourceKey, AssetId)>,
 
     pub(crate) images: crate::contracts::ImageAllowance,
 
-    refused: Vec<(String, Skipped)>,
+    refused: Vec<(SourceKey, Skipped)>,
 
     profiles_ignored: usize,
+
+    animations_stilled: usize,
+
+    cmyk_converted: usize,
+    orientations_unread: usize,
 }
 
 pub(crate) const MAX_IMAGES: usize = 20;
 
 pub(crate) const MAX_IMAGE_ATTEMPTS: usize = MAX_IMAGES * 4;
 
-pub(crate) const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
-pub(crate) const MAX_TOTAL_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Skipped {
@@ -67,6 +93,20 @@ impl Assets {
     }
 
     #[must_use]
+    pub(crate) const fn cmyk_converted(&self) -> usize {
+        self.cmyk_converted
+    }
+
+    pub(crate) const fn orientations_unread(&self) -> usize {
+        self.orientations_unread
+    }
+
+    #[must_use]
+    pub(crate) const fn animations_stilled(&self) -> usize {
+        self.animations_stilled
+    }
+
+    #[must_use]
     pub(crate) fn get(&self, id: AssetId) -> Option<&crate::image::Embeddable> {
         self.entries.get(id.0)
     }
@@ -91,21 +131,25 @@ impl ImageAcquisition for Resolver<'_> {
     ) {
         let outcome = self.resolve_once(src, host, base);
         if let Err(cause) = outcome {
-            self.table.refused.push((src.to_owned(), cause));
+            self.table.refused.push((SourceKey::of(src, base), cause));
         }
     }
 
-    fn outcome(&self, src: &str) -> Option<Result<AssetId, Skipped>> {
+    fn outcome(
+        &self,
+        src: &str,
+        base: Option<&std::path::Path>,
+    ) -> Option<Result<AssetId, Skipped>> {
         self.table
             .by_source
             .iter()
-            .find(|(seen, _)| seen == src)
+            .find(|(seen, _)| seen.is(src, base))
             .map(|(_, id)| Ok(*id))
             .or_else(|| {
                 self.table
                     .refused
                     .iter()
-                    .find(|(seen, _)| seen == src)
+                    .find(|(seen, _)| seen.is(src, base))
                     .map(|(_, cause)| Err(*cause))
             })
     }
@@ -123,11 +167,21 @@ impl Resolver<'_> {
         host: &dyn crate::contracts::RenderHost,
         base: Option<&std::path::Path>,
     ) -> Result<AssetId, Skipped> {
-        if let Some((_, id)) = self.table.by_source.iter().find(|(seen, _)| seen == src) {
+        if let Some((_, id)) = self
+            .table
+            .by_source
+            .iter()
+            .find(|(seen, _)| seen.is(src, base))
+        {
             return Ok(*id);
         }
 
-        if let Some((_, cause)) = self.table.refused.iter().find(|(seen, _)| seen == src) {
+        if let Some((_, cause)) = self
+            .table
+            .refused
+            .iter()
+            .find(|(seen, _)| seen.is(src, base))
+        {
             return Err(*cause);
         }
 
@@ -197,35 +251,42 @@ impl Resolver<'_> {
         }
         self.table.images.charged = self.table.images.charged.saturating_add(bytes.len());
 
-        let embeddable = if bytes.get(..2) == Some(&[0xFF, 0xD8][..]) {
-            crate::image::read_jpeg(&bytes)
+        let read = if bytes.starts_with(&[0xFF, 0xD8]) {
+            crate::image::read_jpeg
+        } else if bytes.starts_with(b"GIF8") {
+            crate::image::read_gif
+        } else if bytes.starts_with(b"RIFF") {
+            crate::image::read_webp
         } else {
-            crate::image::read_png(&bytes)
-        }
-        .map_err(|error| refusal_of(&error))?;
+            crate::image::read_png
+        };
+        let embeddable = read(&bytes).map_err(|error| refusal_of(&error))?;
 
-        Ok(self.insert(src.to_owned(), embeddable))
+        Ok(self.insert(SourceKey::of(src, base), embeddable))
     }
 
-    fn insert(&mut self, src: String, image: crate::image::Embeddable) -> AssetId {
-        let existing = self.table.entries.iter().position(|held| {
-            held.width() == image.width()
-                && held.height() == image.height()
-                && held.colour() == image.colour()
-                && held.payload() == image.payload()
-                && held.bytes() == image.bytes()
-        });
+    fn insert(&mut self, key: SourceKey, image: crate::image::Embeddable) -> AssetId {
+        let existing = self.table.entries.iter().position(|held| held == &image);
         let id = if let Some(index) = existing {
             AssetId(index)
         } else {
             if image.profile_ignored() {
                 self.table.profiles_ignored = self.table.profiles_ignored.saturating_add(1);
             }
+            if image.animated() {
+                self.table.animations_stilled = self.table.animations_stilled.saturating_add(1);
+            }
+            if image.cmyk_converted() {
+                self.table.cmyk_converted = self.table.cmyk_converted.saturating_add(1);
+            }
+            if image.orientation_unread() {
+                self.table.orientations_unread = self.table.orientations_unread.saturating_add(1);
+            }
             self.table.images.accepted = self.table.images.accepted.saturating_add(1);
             self.table.entries.push(image);
             AssetId(self.table.entries.len().saturating_sub(1))
         };
-        self.table.by_source.push((src, id));
+        self.table.by_source.push((key, id));
         id
     }
 }

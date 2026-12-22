@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+pub(crate) use crate::scalars::{parse_dpi, parse_orientation, parse_outline_depth, points, unit};
+
 pub(crate) const STREAM: &str = "-";
 
 pub(crate) const USER_STYLESHEET_TRANSLATION: &str = "uses at most one local UTF-8 user-origin sheet for body element rules \
@@ -7,8 +9,12 @@ pub(crate) const USER_STYLESHEET_TRANSLATION: &str = "uses at most one local UTF
      or band styling; selected local CSS is required and shares the caller-input byte ceiling; \
      existing input/output safety refusals still apply";
 
-pub(crate) const EXTERNAL_LINKS_ENABLE: &str = "emits only supported absolute HTTP(S)/mailto body URI annotations; internal, relative and furniture links remain unavailable; validation diagnostics continue";
+pub(crate) const EXTERNAL_LINKS_ENABLE: &str = "emits only supported absolute HTTP(S)/mailto body URI annotations; relative and furniture links remain unavailable; same-document links follow the internal-link switches; validation diagnostics continue";
+pub(crate) const INTERNAL_LINKS_ENABLE: &str = "resolves same-document fragment links to PDF destinations inside the output; a link whose target cannot be reached is counted in the links-not-created warning";
+pub(crate) const INTERNAL_LINKS_DISABLE: &str = "omits same-document links and counts nothing for them; visible content and layout are unchanged";
 pub(crate) const EXTERNAL_LINKS_DISABLE: &str = "omits URI annotations while retaining content, layout and link validation diagnostics; strict can still refuse those diagnostics";
+
+pub(crate) const OUTLINE_DEPTH_CLAMP: &str = "the outline lists headings from h1 down to this level, and only the levels 1 to 6 exist; a depth below 1 is raised to 1 and one above 6 is lowered to 6";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExternalLinkSelection {
@@ -23,6 +29,24 @@ impl ExternalLinkSelection {
         match self {
             Self::Absent | Self::Enabled => sole_htmltopdf::ExternalLinks::Enabled,
             Self::Disabled => sole_htmltopdf::ExternalLinks::Disabled,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InternalLinkSelection {
+    #[default]
+    Absent,
+    Enabled,
+    Disabled,
+}
+
+impl InternalLinkSelection {
+    #[must_use]
+    pub(crate) fn output(self) -> sole_htmltopdf::InternalLinks {
+        match self {
+            Self::Absent | Self::Enabled => sole_htmltopdf::InternalLinks::Enabled,
+            Self::Disabled => sole_htmltopdf::InternalLinks::Disabled,
         }
     }
 }
@@ -134,6 +158,11 @@ pub(crate) struct Invocation {
 
     pub(crate) images: sole_htmltopdf::Images,
     pub(crate) external_links: sole_htmltopdf::ExternalLinks,
+    pub(crate) internal_links: sole_htmltopdf::InternalLinks,
+
+    pub(crate) bookmarks: sole_htmltopdf::BookmarkChoice,
+
+    pub(crate) bookmark_depth: sole_htmltopdf::BookmarkDepth,
 
     pub(crate) mode: sole_htmltopdf::RenderMode,
 

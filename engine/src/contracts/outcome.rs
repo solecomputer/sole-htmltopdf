@@ -61,6 +61,11 @@ pub enum Warning {
     },
 
     #[error(
+        "{count} text run(s) were set in the default font because no font they ask for is available in the weight, style and characters needed; first asked for: {first:?}"
+    )]
+    FontFamiliesUnavailable { count: usize, first: String },
+
+    #[error(
         "{count} oversized authored-font token(s) were shaped in grapheme-safe chunks; cross-chunk shaping context was unavailable; first: {first:?}"
     )]
     AuthoredShapingContextSplit { count: usize, first: String },
@@ -71,8 +76,8 @@ pub enum Warning {
     AuthoredFontsNotEmbedded { count: usize },
 
     #[error(
-        "{count} box(es) are painted past the {edge} edge of the paper, the \
-         furthest by {worst}pt: {remedy}"
+        "{count} box(es) may be painted past the {edge} edge of the paper every \
+         page class shares, the furthest by {worst}pt: {remedy}"
     )]
     BoxOutsideTheSheet {
         count: usize,
@@ -82,15 +87,15 @@ pub enum Warning {
     },
 
     #[error(
-        "{count} line(s) reach past the edge of the paper, the furthest by \
-         {worst}pt: this is the text's ADVANCE, so some of it may be side \
+        "{count} line(s) may reach past the edge of the paper every page class \
+         shares, the furthest by {worst}pt: this is the text's ADVANCE, so some of it may be side \
          bearing rather than ink — reduce the font size, allow a break, or \
          widen the page"
     )]
     TextReachesPastTheSheet { count: usize, worst: f32 },
 
     #[error(
-        "{count} image(s) were scaled down to fit, the smallest to {smallest} \
+        "{count} image(s) were scaled down to fit, the smallest to {smallest:.2} \
          of the size asked for: they are indivisible, so fitting them keeps \
          the whole picture where overflowing would lose part of it"
     )]
@@ -169,9 +174,9 @@ pub enum Warning {
     BorderLeavesItsPage { count: usize },
 
     #[error(
-        "{count} border(s) enclose content that does not sit inside them — \
-         usually a negative margin pulling content out of its own box — and \
-         were not drawn"
+        "{count} border(s) or background(s) enclose content that does not sit \
+         inside them — usually a negative margin pulling content out of its \
+         own box — and were not drawn"
     )]
     BorderDoesNotEncloseItsContent { count: usize },
 
@@ -180,6 +185,79 @@ pub enum Warning {
          row-group boxes are not generated, so their borders were not drawn"
     )]
     BorderOnRowOrRowGroup { count: usize },
+
+    #[error(
+        "{count} table cell(s) span past the grid-column bound of their row; their \
+         colspan was shortened to stop at it"
+    )]
+    ColspanClamped { count: usize },
+
+    #[error(
+        "{count} multi-column container(s) are too narrow for their declared \
+         columns and were laid out as one column"
+    )]
+    ColumnsTooNarrow { count: usize },
+
+    #[error(
+        "{count} border(s) or background(s) on boxes inside multi-column containers \
+         were not drawn; columns do not paint child borders or backgrounds yet"
+    )]
+    ColumnBordersNotDrawn { count: usize },
+
+    #[error(
+        "{count} multi-column container(s) filled fewer columns than declared: \
+         a child box is not split across columns"
+    )]
+    ColumnsUnfilled { count: usize },
+
+    #[error(
+        "{count} multi-column container(s) inside a table cell, flex item, inline box or \
+         column were laid out as ordinary blocks: multi-column is page-level only so far"
+    )]
+    ColumnsNested { count: usize },
+
+    #[error(
+        "{count} multi-column container(s) nested in a table cell, flex item or column: \
+         column-gap: percentage was not applied, because multi-column is page-level only so far"
+    )]
+    ColumnGapsNested { count: usize },
+
+    #[error(
+        "{count} multi-column container(s) whose column-width fits more columns than the \
+         100 this version lays out: laid out as 100"
+    )]
+    ColumnWidthClamped { count: usize },
+
+    #[error(
+        "{count} multi-column container(s) with too many child boxes were \
+         balanced top-down, not to the least column height"
+    )]
+    ColumnsUnbalanced { count: usize },
+
+    #[error(
+        "{count} table cell(s) with vertical-align: baseline are aligned at the top: their first item is a nested table or flex row, or their row is taller than a page"
+    )]
+    CellBaselineUnmeasured { count: usize },
+
+    #[error(
+        "{count} page break(s) asked for or against inside a table, on a flex item or on inline content were not applied; put it on a block around them"
+    )]
+    PageBreakNotApplied { count: usize },
+
+    #[error(
+        "{count} block(s) asked to stay on one page are taller than a page, so they were split"
+    )]
+    KeptBlockSplit { count: usize },
+
+    #[error(
+        "{count} page break(s) asked for a left, right, recto or verso page that this version does not choose; the break was made without that side"
+    )]
+    PageSideNotChosen { count: usize },
+
+    #[error(
+        "{count} page break(s) asked for a left, right, recto or verso page that a later break in the flow overruled; the later side was used"
+    )]
+    SideBreakSuperseded { count: usize },
 
     #[error(
         "{count} image(s) share a line with other content and were not drawn; \
@@ -210,9 +288,27 @@ pub enum Warning {
     ImageSkipped { count: usize, cause: &'static str },
 
     #[error(
+        "{count} list marker picture(s) were not drawn; the marker type stood in where it has one: {cause}"
+    )]
+    MarkerImageNotDrawn { count: usize, cause: &'static str },
+
+    #[error(
         "{count} image(s) carry a colour profile this version ignores; their colours may shift"
     )]
     ImageColourProfileIgnored { count: usize },
+
+    #[error(
+        "{count} image(s) carry an EXIF orientation this version cannot read; they are drawn as stored"
+    )]
+    ImageOrientationUnread { count: usize },
+
+    #[error(
+        "{count} CMYK JPEG image(s) were converted to RGB by a fixed formula; their colours can differ from a print proof, and one with no Adobe marker may appear inverted"
+    )]
+    ImageCmykConverted { count: usize },
+
+    #[error("{count} animated image(s) are drawn still, as their first frame")]
+    ImageAnimationStilled { count: usize },
 
     #[error(
         "{count} RGB image(s) were left in colour by partial grayscale; use grayscale image sources or --no-images"
@@ -245,9 +341,10 @@ pub enum Warning {
     ListMarkersNotImplemented { count: usize },
 
     #[error(
-        "{count} character(s) could not be represented in the document's \
-         encoding and were replaced with '?' (first was {first:?}); \
-         embedded fonts will lift this limit"
+        "{count} character(s) have no font in this PDF (first was {first:?}); \
+         they are written as themselves for the reader's fonts to show, and \
+         some readers may not show them; supply a font with @font-face to fix \
+         how they look"
     )]
     UnrepresentableCharacters { count: usize, first: char },
 
@@ -278,6 +375,12 @@ pub enum Warning {
          {limit}-annotation safety limit was reached"
     )]
     LinkAnnotationsOmitted { count: usize, limit: usize },
+
+    #[error(
+        "{count} outline item(s) were omitted after the document's \
+         {limit}-item safety limit was reached"
+    )]
+    BookmarksOmitted { count: usize, limit: usize },
 
     #[error(
         "recovered from {count} markup error(s); the first was: {first}. \
@@ -374,6 +477,22 @@ pub enum Warning {
 
     #[error("authored @page size or margins were ignored: {reason}")]
     AuthorPageIgnored { reason: &'static str },
+
+    #[error(
+        "{count} page-context margin(s) were not applied (for example: {}); the page's own margin was used.",
+        examples.join(", ")
+    )]
+    PageContextMarginNotApplied { count: usize, examples: Vec<String> },
+
+    #[error(
+        "the text area of {class} is the shortest, so every page is fitted to it: {rows_split} row(s) split, {units_scaled} picture(s) scaled down and {keeps_split} kept block(s) split to fit it"
+    )]
+    ShortestPageLimited {
+        rows_split: usize,
+        units_scaled: usize,
+        keeps_split: usize,
+        class: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

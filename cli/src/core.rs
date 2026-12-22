@@ -33,8 +33,8 @@ usage: sole-htmltopdf [OPTION]... <input>... <output>
             device, or a pipe open for writing alone on another descriptor, is
             written to.
 
-This version recognises wkhtmltopdf 0.12.6's documented option grammar, but it
-is not yet a drop-in replacement. Ordinary inputs render in caller order,
+This version recognises wkhtmltopdf 0.12.6's documented option grammar.
+Ordinary inputs render in caller order,
 each starting fresh pages with shared global options. A cover renders only
 when no page is present. Skipped covers and TOC are named on stderr.
 For multiple inputs, unreadable bodies are skipped; all unreadable, encoding,
@@ -69,6 +69,11 @@ Selected local CSS is required: unreadable, oversized or non-UTF-8 CSS stops
 the job. Body, author CSS, user CSS and bands share one caller-input byte ceiling.
 For a non-UTF-8 native filename use separate option/value tokens, not =VALUE.
 
+Internal-link controls use the final --enable-internal-links or
+--disable-internal-links choice in both modes. Enable resolves same-document
+fragment links to destinations inside the output, and a target that cannot be
+reached is counted in the links-not-created warning. Disable omits those sources
+and counts nothing for them.
 External-link controls use the final --enable-external-links or
 --disable-external-links choice in both modes. Enable permits only supported
 absolute HTTP(S)/mailto body URI annotations. Disable omits those annotations
@@ -404,6 +409,13 @@ fn refuse_if_any<I: IntoIterator<Item = String>>(diagnostics: I) -> Result<(), E
     })
 }
 
+fn apply_links(invocation: &Invocation, options: &mut sole_htmltopdf::RenderOptions) {
+    options.external_links = invocation.external_links;
+    options.internal_links = invocation.internal_links;
+    options.bookmarks = invocation.bookmarks;
+    options.bookmark_depth = invocation.bookmark_depth;
+}
+
 #[must_use = "prepared options and their diagnostics must reach the render/strict boundary"]
 fn options_for(
     invocation: &Invocation,
@@ -456,7 +468,7 @@ fn options_for(
     }
     options.medium = invocation.medium;
     options.images = invocation.images;
-    options.external_links = invocation.external_links;
+    apply_links(invocation, &mut options);
     options.author_stylesheets = invocation
         .stylesheets
         .iter()

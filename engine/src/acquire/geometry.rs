@@ -25,51 +25,90 @@ pub(crate) fn resolve_tree(
 ) {
     if let crate::contracts::InlineContent::Replaced(request) = &node.content {
         let request = request.clone();
-
-        if world.images == crate::contracts::Images::Off {
-            skipped.push(Skipped::Disabled);
-            node.content = fallback_for(request.alt);
-            for child in &mut node.children {
-                resolve_tree(child, world, acquisition, skipped);
-            }
-            return;
-        }
-        acquisition.resolve(&request.source, world.host, world.base);
-        match acquisition.outcome(&request.source) {
-            Some(Ok(id)) => {
-                let image = acquisition
-                    .image(id)
-                    .map(|image| (image.width(), image.height()));
-                if let Some((pixels_wide, pixels_high)) = image {
-                    let used = used_size(&request, pixels_wide, pixels_high, world);
-                    node.content =
-                        crate::contracts::InlineContent::Placed(crate::contracts::PlacedImage {
-                            asset: id.index(),
-                            width: used.width,
-                            height: used.height,
-                            acquired_scale: used.scale,
-                        });
-                } else {
-                    skipped.push(Skipped::Refused(
-                        "the resolved image was not in its asset table",
-                    ));
-                    node.content = fallback_for(request.alt);
-                }
-            }
-            Some(Err(cause)) => {
+        node.content = match settle(&request, world.base, world, acquisition) {
+            Ok(placed) => crate::contracts::InlineContent::Placed(placed),
+            Err(cause) => {
                 skipped.push(cause);
-                node.content = fallback_for(request.alt);
+                fallback_for(request.alt)
             }
-            None => {
-                skipped.push(Skipped::Refused(
-                    "the acquisition service did not retain its outcome",
-                ));
-                node.content = fallback_for(request.alt);
-            }
-        }
+        };
     }
     for child in &mut node.children {
         resolve_tree(child, world, acquisition, skipped);
+    }
+}
+
+pub(crate) fn resolve_markers(
+    node: &mut crate::contracts::BoxNode,
+    world: &World<'_>,
+    acquisition: &mut impl ImageAcquisition,
+    skipped: &mut Vec<Skipped>,
+) {
+    if let Some(marker) = node.marker.take() {
+        node.marker = match marker.content {
+            crate::contracts::MarkerContent::Pending {
+                request,
+                base,
+                fallback,
+            } => match settle(&request, base.as_deref().or(world.base), world, acquisition) {
+                Ok(placed) => Some(crate::contracts::BoxMarker {
+                    content: crate::contracts::MarkerContent::Placed(placed),
+                    placement: marker.placement,
+                }),
+                Err(cause) => {
+                    skipped.push(cause);
+                    fallback.map(|glyph| crate::contracts::BoxMarker {
+                        content: crate::contracts::MarkerContent::Glyph(glyph),
+                        placement: marker.placement,
+                    })
+                }
+            },
+            content @ (crate::contracts::MarkerContent::Glyph(_)
+            | crate::contracts::MarkerContent::Placed(_)) => Some(crate::contracts::BoxMarker {
+                content,
+                placement: marker.placement,
+            }),
+        };
+    }
+    for child in &mut node.children {
+        resolve_markers(child, world, acquisition, skipped);
+    }
+}
+
+fn settle(
+    request: &crate::contracts::ImageRequest,
+    base: Option<&std::path::Path>,
+    world: &World<'_>,
+    acquisition: &mut impl ImageAcquisition,
+) -> Result<crate::contracts::PlacedImage, Skipped> {
+    if world.images == crate::contracts::Images::Off {
+        return Err(Skipped::Disabled);
+    }
+    acquisition.resolve(&request.source, world.host, base);
+    match acquisition.outcome(&request.source, base) {
+        Some(Ok(id)) => {
+            let image = acquisition
+                .image(id)
+                .map(crate::image::Embeddable::shown_size);
+            match image {
+                Some((pixels_wide, pixels_high)) => {
+                    let used = used_size(request, pixels_wide, pixels_high, world);
+                    Ok(crate::contracts::PlacedImage {
+                        asset: id.index(),
+                        width: used.width,
+                        height: used.height,
+                        acquired_scale: used.scale,
+                    })
+                }
+                None => Err(Skipped::Refused(
+                    "the resolved image was not in its asset table",
+                )),
+            }
+        }
+        Some(Err(cause)) => Err(cause),
+        None => Err(Skipped::Refused(
+            "the acquisition service did not retain its outcome",
+        )),
     }
 }
 

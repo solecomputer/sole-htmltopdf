@@ -105,6 +105,16 @@ impl Node {
         }
     }
 
+    pub(crate) fn namespace(&self) -> Option<&html5ever::Namespace> {
+        match &self.kind {
+            NodeKind::Element { name, .. } => Some(&name.ns),
+            NodeKind::Document
+            | NodeKind::Doctype { .. }
+            | NodeKind::Text(_)
+            | NodeKind::Comment => None,
+        }
+    }
+
     pub(crate) fn tag(&self) -> Option<&str> {
         match &self.kind {
             NodeKind::Element { name, .. } => Some(&name.local),

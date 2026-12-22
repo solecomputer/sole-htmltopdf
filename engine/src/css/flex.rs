@@ -1,4 +1,4 @@
-use super::contracts::{FlexContainerUpdate, FlexItemUpdate, Property};
+use super::contracts::{DeclaredGap, FlexContainerUpdate, FlexItemUpdate, Property};
 use super::declarations::{Outcome, keyword, parse_length_value};
 
 #[allow(
@@ -40,13 +40,9 @@ pub(super) fn value_of(name: &str, parser: &mut cssparser::Parser<'_, '_>) -> Op
             Ok(value) => Outcome::Value(Property::FlexItem(FlexItemUpdate::AlignSelf(value))),
             Err(()) => Outcome::Malformed,
         },
-        "row-gap" => gap_outcome(parser, "row-gap", false, |row, _| {
-            FlexContainerUpdate::RowGap(row)
-        }),
-        "column-gap" => gap_outcome(parser, "column-gap", false, |column, _| {
-            FlexContainerUpdate::ColumnGap(column)
-        }),
-        "gap" => gap_outcome(parser, "gap", true, FlexContainerUpdate::Gap),
+        "row-gap" => row_gap_outcome(parser),
+        "column-gap" => column_gap_outcome(parser),
+        "gap" => gap_shorthand_outcome(parser),
         "flex-grow" => parse_factor(parser)
             .map(|value| Property::FlexItem(FlexItemUpdate::Grow(value)))
             .map_or(Outcome::Malformed, Outcome::Value),
@@ -133,38 +129,95 @@ fn refused_phrase(parser: &mut cssparser::Parser<'_, '_>, phrases: &[&[&str]]) -
     None
 }
 
-fn gap_outcome(
-    parser: &mut cssparser::Parser<'_, '_>,
-    name: &str,
-    allow_pair: bool,
-    update: impl FnOnce(crate::contracts::Spacing, crate::contracts::Spacing) -> FlexContainerUpdate,
-) -> Outcome {
+#[derive(Clone, Copy)]
+enum GapComponent {
+    Normal,
+    Length(crate::contracts::Spacing),
+
+    Percent(f32),
+}
+
+fn gap_component(parser: &mut cssparser::Parser<'_, '_>) -> Option<GapComponent> {
+    if parser
+        .try_parse(|input| input.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Some(GapComponent::Normal);
+    }
+
+    if let Ok(fraction) = parser.try_parse(cssparser::Parser::expect_percentage) {
+        return (fraction.is_finite() && fraction >= 0.0)
+            .then_some(GapComponent::Percent(fraction));
+    }
+    non_negative(parser.try_parse(parse_length_value).ok()?).map(GapComponent::Length)
+}
+
+fn rem_refusal(parser: &mut cssparser::Parser<'_, '_>, name: &str) -> Option<Outcome> {
     let start = parser.state();
-    let mut contains_percentage = false;
     let mut contains_rem = false;
     while let Ok(token) = parser.next() {
-        contains_percentage |= matches!(token, cssparser::Token::Percentage { .. });
         contains_rem |= matches!(
             token,
             cssparser::Token::Dimension { unit, .. } if unit.eq_ignore_ascii_case("rem")
         );
     }
     parser.reset(&start);
-    if contains_percentage {
-        return Outcome::Refused(format!("{name}: percentage"));
-    }
+    contains_rem.then(|| Outcome::Refused(format!("{name}: rem")))
+}
 
-    if contains_rem {
-        return Outcome::Refused(format!("{name}: rem"));
+fn row_gap_outcome(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
+    if let Some(refused) = rem_refusal(parser, "row-gap") {
+        return refused;
     }
-    let parsed = if allow_pair {
-        parse_gap(parser)
-    } else {
-        gap_value(parser).map(|value| (value, value)).ok_or(())
+    let row = match gap_component(parser) {
+        Some(GapComponent::Normal) => crate::contracts::Spacing::points(0.0),
+        Some(GapComponent::Length(spacing)) => spacing,
+        Some(GapComponent::Percent(_)) => {
+            return Outcome::Refused("row-gap: percentage".to_owned());
+        }
+        None => return Outcome::Malformed,
     };
-    match parsed {
-        Ok((row, column)) => Outcome::Value(Property::FlexContainer(update(row, column))),
-        Err(()) => Outcome::Malformed,
+    Outcome::Value(Property::FlexContainer(FlexContainerUpdate::RowGap(row)))
+}
+
+fn column_gap_outcome(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
+    if let Some(refused) = rem_refusal(parser, "column-gap") {
+        return refused;
+    }
+    match gap_component(parser) {
+        Some(component) => Outcome::Value(Property::FlexContainer(FlexContainerUpdate::ColumnGap(
+            declared(component),
+        ))),
+        None => Outcome::Malformed,
+    }
+}
+
+fn gap_shorthand_outcome(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
+    if let Some(refused) = rem_refusal(parser, "gap") {
+        return refused;
+    }
+    let Some(first) = gap_component(parser) else {
+        return Outcome::Malformed;
+    };
+    let column = parser
+        .try_parse(|input| gap_component(input).ok_or(()))
+        .unwrap_or(first);
+    let row = match first {
+        GapComponent::Normal => crate::contracts::Spacing::points(0.0),
+        GapComponent::Length(spacing) => spacing,
+        GapComponent::Percent(_) => return Outcome::Refused("gap: percentage".to_owned()),
+    };
+    Outcome::Value(Property::FlexContainer(FlexContainerUpdate::Gap(
+        row,
+        declared(column),
+    )))
+}
+
+fn declared(component: GapComponent) -> DeclaredGap {
+    match component {
+        GapComponent::Normal => DeclaredGap::Normal,
+        GapComponent::Length(spacing) => DeclaredGap::Length(spacing),
+        GapComponent::Percent(fraction) => DeclaredGap::Percent(fraction),
     }
 }
 
@@ -189,26 +242,6 @@ fn parse_factor(parser: &mut cssparser::Parser<'_, '_>) -> Option<crate::contrac
 
 fn non_negative(spacing: crate::contracts::Spacing) -> Option<crate::contracts::Spacing> {
     (spacing.points >= 0.0 && spacing.em >= 0.0).then_some(spacing)
-}
-
-fn gap_value(parser: &mut cssparser::Parser<'_, '_>) -> Option<crate::contracts::Spacing> {
-    if parser
-        .try_parse(|input| input.expect_ident_matching("normal"))
-        .is_ok()
-    {
-        return Some(crate::contracts::Spacing::points(0.0));
-    }
-    non_negative(parser.try_parse(parse_length_value).ok()?)
-}
-
-fn parse_gap(
-    parser: &mut cssparser::Parser<'_, '_>,
-) -> Result<(crate::contracts::Spacing, crate::contracts::Spacing), ()> {
-    let row = gap_value(parser).ok_or(())?;
-    let column = parser
-        .try_parse(|input| gap_value(input).ok_or(()))
-        .unwrap_or(row);
-    Ok((row, column))
 }
 
 fn parse_basis(parser: &mut cssparser::Parser<'_, '_>) -> Option<crate::contracts::FlexBasis> {

@@ -1,6 +1,8 @@
 pub(crate) use super::assets::{AssetId, Assets, Skipped, resolver};
 
-pub(crate) use super::geometry::{World, resolve_tree as populate_images};
+pub(crate) use super::geometry::{
+    World, resolve_markers as populate_markers, resolve_tree as populate_images,
+};
 
 pub(crate) use super::source::{Source, parse_source, source_fits};
 pub(crate) use crate::contracts::Error;
@@ -21,7 +23,11 @@ pub(crate) trait ImageAcquisition {
     );
 
     #[must_use = "the outcome decides drawing or the named fallback"]
-    fn outcome(&self, src: &str) -> Option<Result<AssetId, Skipped>>;
+    fn outcome(
+        &self,
+        src: &str,
+        base: Option<&std::path::Path>,
+    ) -> Option<Result<AssetId, Skipped>>;
 
     #[must_use = "a missing admitted image must be handled"]
     fn image(&self, id: AssetId) -> Option<&crate::contracts::Embeddable>;

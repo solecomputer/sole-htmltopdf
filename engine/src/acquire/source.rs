@@ -11,6 +11,8 @@ pub(crate) enum Source {
 pub(crate) enum Media {
     Png,
     Jpeg,
+    Gif,
+    Webp,
 }
 
 pub(crate) const MAX_INLINE_ENCODED_BYTES: usize = 6 * 1024 * 1024;
@@ -81,10 +83,12 @@ fn parse_data_uri(rest: &str) -> Result<Source, Error> {
     let media = match parts.next().unwrap_or_default().trim() {
         "image/png" => Media::Png,
         "image/jpeg" | "image/jpg" => Media::Jpeg,
+        "image/gif" => Media::Gif,
+        "image/webp" => Media::Webp,
         "" => return Err(refuse("an inline image that declares no media type")),
         _ => {
             return Err(refuse(
-                "an inline image whose media type is not PNG or JPEG",
+                "an inline image whose media type is not PNG, JPEG, GIF or WebP",
             ));
         }
     };
@@ -114,6 +118,8 @@ fn parse_data_uri(rest: &str) -> Result<Source, Error> {
     let agrees = match media {
         Media::Png => signature_is_png,
         Media::Jpeg => signature_is_jpeg,
+        Media::Gif => bytes.starts_with(b"GIF8"),
+        Media::Webp => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(&b"WEBP"[..]),
     };
     if !agrees {
         return Err(refuse(

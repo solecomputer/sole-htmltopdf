@@ -10,6 +10,18 @@ pub(crate) fn select(colour: Rgb, output: OutputColours) -> Paint {
     }
 }
 
+pub(crate) fn stroke(content: &mut Content, paint: Paint) {
+    match paint {
+        Paint::Original(colour) => {
+            let (red, green, blue) = colour.channels();
+            content.set_stroke_rgb(red, green, blue);
+        }
+        Paint::Grayscale(gray) => {
+            content.set_stroke_gray(gray.get());
+        }
+    }
+}
+
 pub(crate) fn fill(content: &mut Content, paint: Paint) {
     match paint {
         Paint::Original(colour) => {

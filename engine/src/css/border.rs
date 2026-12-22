@@ -422,6 +422,21 @@ pub(super) struct Naming {
     pub(super) keyword: &'static str,
 }
 
+pub(crate) fn paint_colour(value: &str) -> Option<SpecifiedColour> {
+    let mut input = cssparser::ParserInput::new(value);
+    let mut parser = cssparser::Parser::new(&mut input);
+    match colour(
+        &mut parser,
+        Naming {
+            value: "paint colour",
+            keyword: "paint",
+        },
+    ) {
+        Colour::Used(specified) if parser.is_exhausted() => Some(specified),
+        Colour::Used(_) | Colour::Refused(_) | Colour::Malformed => None,
+    }
+}
+
 pub(super) const BORDER_NAMING: Naming = Naming {
     value: "border colour",
     keyword: "border",

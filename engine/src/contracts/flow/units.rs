@@ -1,5 +1,14 @@
 use crate::contracts::{Error, FontSize, Length, LinkTarget, Rgb};
 
+mod marker_lanes;
+mod translation;
+mod vector;
+
+pub(crate) use vector::{
+    FlowVector, LineCap, LineJoin, PathSegment, Point, VectorGraphic, VectorShape, VectorStroke,
+    ViewBox,
+};
+
 #[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct FlowFragment {
@@ -14,6 +23,8 @@ pub struct FlowFragment {
     pub(crate) positioned: Option<crate::font::PositionedRun>,
 
     pub colour: Rgb,
+
+    pub(crate) rules: Option<crate::contracts::TextRules>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -67,11 +78,6 @@ impl FlowLink {
         self.height = Length::try_new(bottom - top, "coalescing a link rectangle's height")?;
         Ok(true)
     }
-
-    pub(crate) fn rebased(mut self, delta: f32) -> Result<Self, Error> {
-        self.y = Length::try_new(self.y.get() + delta, "moving a link down its flow")?;
-        Ok(self)
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -86,13 +92,35 @@ pub struct FlowUnit {
 
     images: Vec<FlowImage>,
 
+    vectors: Vec<FlowVector>,
+
     links: Vec<FlowLink>,
+
+    marks: Vec<FlowMark>,
+
+    baseline: Option<Length>,
 }
 
-struct UnitContents {
-    fragments: Vec<FlowFragment>,
-    images: Vec<FlowImage>,
-    links: Vec<FlowLink>,
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FlowMark {
+    pub(crate) anchor: crate::fragments::AnchorId,
+    pub(crate) x: Length,
+    pub(crate) y: Length,
+}
+
+pub(crate) struct UnitContents {
+    pub(crate) fragments: Vec<FlowFragment>,
+    pub(crate) images: Vec<FlowImage>,
+    pub(crate) vectors: Vec<FlowVector>,
+    pub(crate) links: Vec<FlowLink>,
+    pub(crate) marks: Vec<FlowMark>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingMark {
+    anchor: crate::fragments::AnchorId,
+    x: Length,
+    y: Option<Length>,
 }
 
 impl Band {
@@ -148,12 +176,26 @@ impl FlexItemFlow {
 #[derive(Debug, PartialEq)]
 pub struct CellFlow {
     units: Vec<FlowUnit>,
+
+    shades: Vec<super::CellShade>,
 }
 
 impl CellFlow {
     #[must_use]
     pub const fn new(units: Vec<FlowUnit>) -> Self {
-        Self { units }
+        Self {
+            units,
+            shades: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn with_shade(self, shades: Vec<super::CellShade>) -> Self {
+        Self { shades, ..self }
+    }
+
+    fn row_shades(cells: &[Self]) -> Vec<super::CellShade> {
+        cells.iter().flat_map(|c| &c.shades).copied().collect()
     }
 }
 
@@ -212,10 +254,20 @@ impl RowPlacement {
     }
 }
 
+fn add_consumed(taken: &mut [usize], consumed: &[usize]) {
+    for (column_index, count) in consumed.iter().enumerate() {
+        if let Some(slot) = taken.get_mut(column_index) {
+            *slot = slot.saturating_add(*count);
+        }
+    }
+}
+
 type SliceParts = (
     Vec<FlowFragment>,
     Vec<FlowImage>,
+    Vec<FlowVector>,
     Vec<FlowLink>,
+    Vec<FlowMark>,
     Vec<FlowBand>,
     f32,
 );
@@ -230,7 +282,9 @@ fn build_slice(
 ) -> Result<SliceParts, Error> {
     let mut fragments = Vec::new();
     let mut images = Vec::new();
+    let mut vectors = Vec::new();
     let mut links = Vec::new();
+    let mut marks = Vec::new();
     let mut nested = Vec::new();
     let mut height = 0.0_f32;
     for (column_index, column) in columns.iter().enumerate() {
@@ -248,10 +302,18 @@ fn build_slice(
             let placed = unit.duplicate().rebased(delta)?;
             height = height.max(placed.top().get() + placed.height().get() - slice_top);
             nested.extend(placed.all_bands());
-            let (unit_fragments, unit_images, unit_links) = placed.into_contents();
+            let UnitContents {
+                fragments: unit_fragments,
+                images: unit_images,
+                vectors: unit_vectors,
+                links: unit_links,
+                marks: unit_marks,
+            } = placed.into_contents();
             fragments.extend(unit_fragments);
             images.extend(unit_images);
+            vectors.extend(unit_vectors);
             links.extend(unit_links);
+            marks.extend(unit_marks);
             if let Some(row) = placement.get_mut(column_index)
                 && let Some(slot) = row.get_mut(done.saturating_add(offset))
             {
@@ -262,7 +324,7 @@ fn build_slice(
             }
         }
     }
-    Ok((fragments, images, links, nested, height))
+    Ok((fragments, images, vectors, links, marks, nested, height))
 }
 
 fn prefix_that_fits(column: &[FlowUnit], from: usize, usable: f32) -> usize {
@@ -306,10 +368,39 @@ impl FlowUnit {
             Vec::new(),
             UnitContents {
                 fragments,
+                vectors: Vec::new(),
                 images: Vec::new(),
                 links: Vec::new(),
+                marks: Vec::new(),
             },
         )
+    }
+
+    #[must_use]
+    pub(crate) fn with_images(mut self, images: Vec<FlowImage>) -> Self {
+        self.images.extend(images);
+        self
+    }
+
+    pub(crate) fn with_vectors(mut self, vectors: Vec<FlowVector>) -> Self {
+        self.vectors.extend(vectors);
+        self
+    }
+
+    pub(crate) fn with_marks(mut self, marks: Vec<FlowMark>) -> Self {
+        self.marks.extend(marks);
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_baseline(mut self, baseline: Option<Length>) -> Self {
+        self.baseline = baseline;
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn baseline(&self) -> Option<Length> {
+        self.baseline
     }
 
     pub(crate) fn line_with_links(
@@ -327,8 +418,10 @@ impl FlowUnit {
             Vec::new(),
             UnitContents {
                 fragments,
+                vectors: Vec::new(),
                 images: Vec::new(),
                 links,
+                marks: Vec::new(),
             },
         )
     }
@@ -342,8 +435,10 @@ impl FlowUnit {
             Vec::new(),
             UnitContents {
                 fragments: Vec::new(),
+                vectors: Vec::new(),
                 images: Vec::new(),
                 links: Vec::new(),
+                marks: Vec::new(),
             },
         )
     }
@@ -358,15 +453,28 @@ impl FlowUnit {
         let mut fragments = Vec::new();
 
         let mut images = Vec::new();
+        let mut vectors = Vec::new();
         let mut links = Vec::new();
+        let mut marks = Vec::new();
         for cell in cells {
+            for shade in cell.shades {
+                nested.push(shade.spanning(top, height));
+            }
             for unit in cell.units {
                 let placed = unit.rebased(top.get())?;
                 nested.extend(placed.all_bands());
-                let (cell_fragments, cell_images, cell_links) = placed.into_contents();
+                let UnitContents {
+                    fragments: cell_fragments,
+                    images: cell_images,
+                    vectors: cell_vectors,
+                    links: cell_links,
+                    marks: cell_marks,
+                } = placed.into_contents();
                 fragments.extend(cell_fragments);
                 images.extend(cell_images);
+                vectors.extend(cell_vectors);
                 links.extend(cell_links);
+                marks.extend(cell_marks);
             }
         }
         Self::new(
@@ -378,7 +486,9 @@ impl FlowUnit {
             UnitContents {
                 fragments,
                 images,
+                vectors,
                 links,
+                marks,
             },
         )
     }
@@ -392,15 +502,25 @@ impl FlowUnit {
         let mut nested = Vec::new();
         let mut fragments = Vec::new();
         let mut images = Vec::new();
+        let mut vectors = Vec::new();
         let mut links = Vec::new();
+        let mut marks = Vec::new();
         for item in items {
             for unit in item.units {
                 let placed = unit.rebased(top.get() + item.offset)?;
                 nested.extend(placed.all_bands());
-                let (item_fragments, item_images, item_links) = placed.into_contents();
+                let UnitContents {
+                    fragments: item_fragments,
+                    images: item_images,
+                    vectors: item_vectors,
+                    links: item_links,
+                    marks: item_marks,
+                } = placed.into_contents();
                 fragments.extend(item_fragments);
                 images.extend(item_images);
+                vectors.extend(item_vectors);
                 links.extend(item_links);
+                marks.extend(item_marks);
             }
         }
         Self::new(
@@ -412,7 +532,9 @@ impl FlowUnit {
             UnitContents {
                 fragments,
                 images,
+                vectors,
                 links,
+                marks,
             },
         )
     }
@@ -420,21 +542,32 @@ impl FlowUnit {
     pub(crate) fn inline_line(
         top: Length,
         height: Length,
+        baseline: Length,
         band: Band,
         items: Vec<FlexItemFlow>,
     ) -> Result<Self, Error> {
         let mut nested = Vec::new();
         let mut fragments = Vec::new();
         let mut images = Vec::new();
+        let mut vectors = Vec::new();
         let mut links = Vec::new();
+        let mut marks = Vec::new();
         for item in items {
             for unit in item.units {
                 let placed = unit.rebased(top.get() + item.offset)?;
                 nested.extend(placed.all_bands());
-                let (item_fragments, item_images, item_links) = placed.into_contents();
+                let UnitContents {
+                    fragments: item_fragments,
+                    images: item_images,
+                    vectors: item_vectors,
+                    links: item_links,
+                    marks: item_marks,
+                } = placed.into_contents();
                 fragments.extend(item_fragments);
                 images.extend(item_images);
+                vectors.extend(item_vectors);
                 links.extend(item_links);
+                marks.extend(item_marks);
             }
         }
         Self::new(
@@ -446,9 +579,12 @@ impl FlowUnit {
             UnitContents {
                 fragments,
                 images,
+                vectors,
                 links,
+                marks,
             },
         )
+        .map(|unit| unit.with_baseline(Some(baseline)))
     }
 
     pub(crate) fn row_slices(
@@ -463,6 +599,7 @@ impl FlowUnit {
             return Ok(RowOutcome::Whole(Self::row(top, height, band, cells)?));
         }
 
+        let shades = CellFlow::row_shades(&cells);
         let columns: Vec<Vec<Self>> = cells.into_iter().map(|cell| cell.units).collect();
         let mut taken: Vec<usize> = vec![0; columns.len()];
         let mut placement: Vec<Vec<Placed>> = columns
@@ -498,7 +635,7 @@ impl FlowUnit {
                 }
             }
 
-            let built = build_slice(
+            let (fragments, images, vectors, links, marks, nested, slice_height) = build_slice(
                 &columns,
                 &taken,
                 &consumed,
@@ -506,12 +643,7 @@ impl FlowUnit {
                 &mut placement,
                 slices.len(),
             )?;
-            let (fragments, images, links, nested, slice_height) = built;
-            for (column_index, count) in consumed.iter().enumerate() {
-                if let Some(slot) = taken.get_mut(column_index) {
-                    *slot = slot.saturating_add(*count);
-                }
-            }
+            add_consumed(&mut taken, &consumed);
             slices.push(Self::new(
                 UnitKind::RowSlice,
                 Length::try_new(slice_top, "the top of a row slice")?,
@@ -521,7 +653,9 @@ impl FlowUnit {
                 UnitContents {
                     fragments,
                     images,
+                    vectors,
                     links,
+                    marks,
                 },
             )?);
             slice_top += slice_height;
@@ -537,7 +671,11 @@ impl FlowUnit {
             .fold(0.0_f32, f32::max);
 
         if slices.is_empty() {
-            return Ok(RowOutcome::Whole(Self::row(top, height, band, Vec::new())?));
+            let bare = shades
+                .into_iter()
+                .map(|shade| CellFlow::new(Vec::new()).with_shade(vec![shade]))
+                .collect();
+            return Ok(RowOutcome::Whole(Self::row(top, height, band, bare)?));
         }
 
         let trailing = (height.get() - content).max(0.0);
@@ -554,11 +692,21 @@ impl FlowUnit {
             slice_top += trailing;
         }
 
+        for slice in &mut slices {
+            slice.underlay(&shades);
+        }
+
         Ok(RowOutcome::Sliced(RowSlices {
             slices,
             placement,
             extent: Length::try_new(slice_top - top.get(), "a sliced row's extent")?,
         }))
+    }
+
+    fn underlay(&mut self, shades: &[super::CellShade]) {
+        let (top, height) = (self.top, self.height);
+        let under = shades.iter().map(|shade| shade.spanning(top, height));
+        self.nested.splice(0..0, under);
     }
 
     #[must_use]
@@ -567,60 +715,7 @@ impl FlowUnit {
     }
 
     pub(crate) fn rebased(self, delta: f32) -> Result<Self, Error> {
-        let Self {
-            kind,
-            top,
-            height,
-            band,
-            nested,
-            fragments,
-            images,
-            links,
-        } = self;
-        Ok(Self {
-            kind,
-            top: Length::try_new(top.get() + delta, "moving a unit down its flow")?,
-            height,
-            band,
-            nested: nested
-                .into_iter()
-                .map(|inherited| {
-                    Ok(FlowBand {
-                        top: Length::try_new(
-                            inherited.top.get() + delta,
-                            "moving an inherited band down its flow",
-                        )?,
-                        ..inherited
-                    })
-                })
-                .collect::<Result<Vec<_>, Error>>()?,
-            fragments: fragments
-                .into_iter()
-                .map(|fragment| {
-                    Ok(FlowFragment {
-                        y: Length::try_new(
-                            fragment.y.get() + delta,
-                            "moving a fragment down its flow",
-                        )?,
-                        ..fragment
-                    })
-                })
-                .collect::<Result<Vec<_>, Error>>()?,
-
-            images: images
-                .into_iter()
-                .map(|image| {
-                    Ok(FlowImage {
-                        y: Length::try_new(image.y.get() + delta, "moving an image down its flow")?,
-                        ..image
-                    })
-                })
-                .collect::<Result<Vec<_>, Error>>()?,
-            links: links
-                .into_iter()
-                .map(|link| link.rebased(delta))
-                .collect::<Result<Vec<_>, Error>>()?,
-        })
+        self.translated(0.0, delta)
     }
 
     fn duplicate(&self) -> Self {
@@ -629,8 +724,12 @@ impl FlowUnit {
             top: self.top,
             height: self.height,
             band: self.band,
+            baseline: self.baseline,
+
             images: self.images.clone(),
+            vectors: self.vectors.clone(),
             links: self.links.clone(),
+            marks: self.marks.clone(),
             nested: self.nested.clone(),
             fragments: self
                 .fragments
@@ -638,6 +737,8 @@ impl FlowUnit {
                 .map(|fragment| FlowFragment {
                     text: fragment.text.clone(),
                     positioned: fragment.positioned.clone(),
+
+                    rules: fragment.rules.clone(),
                     ..*fragment
                 })
                 .collect(),
@@ -695,7 +796,10 @@ impl FlowUnit {
             nested,
             fragments: contents.fragments,
             images: contents.images,
+            vectors: contents.vectors,
             links: contents.links,
+            marks: contents.marks,
+            baseline: None,
         })
     }
 
@@ -709,7 +813,32 @@ impl FlowUnit {
             UnitContents {
                 fragments: Vec::new(),
                 images: vec![image],
+                vectors: Vec::new(),
                 links: Vec::new(),
+                marks: Vec::new(),
+            },
+        )
+    }
+
+    pub(crate) fn vector_with_link(
+        top: Length,
+        height: Length,
+        band: Band,
+        vector: FlowVector,
+        link: Option<FlowLink>,
+    ) -> Result<Self, Error> {
+        Self::new(
+            UnitKind::Image,
+            top,
+            height,
+            band,
+            Vec::new(),
+            UnitContents {
+                fragments: Vec::new(),
+                images: Vec::new(),
+                vectors: vec![vector],
+                links: link.into_iter().collect(),
+                marks: Vec::new(),
             },
         )
     }
@@ -730,7 +859,9 @@ impl FlowUnit {
             UnitContents {
                 fragments: Vec::new(),
                 images: vec![image],
+                vectors: Vec::new(),
                 links: link.into_iter().collect(),
+                marks: Vec::new(),
             },
         )
     }
@@ -756,8 +887,14 @@ impl FlowUnit {
     }
 
     #[must_use]
-    pub(crate) fn into_contents(self) -> (Vec<FlowFragment>, Vec<FlowImage>, Vec<FlowLink>) {
-        (self.fragments, self.images, self.links)
+    pub(crate) fn into_contents(self) -> UnitContents {
+        UnitContents {
+            fragments: self.fragments,
+            images: self.images,
+            vectors: self.vectors,
+            links: self.links,
+            marks: self.marks,
+        }
     }
 }
 
@@ -766,12 +903,34 @@ const FLOW_ORDER_TOLERANCE: f32 = 0.01;
 #[derive(Debug, Default, PartialEq)]
 pub struct FlowUnits {
     units: Vec<FlowUnit>,
+
+    pending: Vec<PendingMark>,
 }
 
 impl FlowUnits {
     #[must_use]
     pub const fn new() -> Self {
-        Self { units: Vec::new() }
+        Self {
+            units: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    pub(crate) fn mark_next(&mut self, anchor: crate::fragments::AnchorId, x: Length) {
+        self.pending.push(PendingMark { anchor, x, y: None });
+    }
+
+    pub(crate) fn mark_next_at(
+        &mut self,
+        anchor: crate::fragments::AnchorId,
+        x: Length,
+        y: Length,
+    ) {
+        self.pending.push(PendingMark {
+            anchor,
+            x,
+            y: Some(y),
+        });
     }
 
     pub(crate) fn take_units(&mut self) -> Vec<FlowUnit> {
@@ -795,7 +954,15 @@ impl FlowUnits {
         ))
     }
 
-    pub fn push(&mut self, unit: FlowUnit) -> Result<(), Error> {
+    pub fn push(&mut self, mut unit: FlowUnit) -> Result<(), Error> {
+        for pending in self.pending.drain(..) {
+            unit.marks.push(FlowMark {
+                anchor: pending.anchor,
+                x: pending.x,
+                y: pending.y.unwrap_or(unit.top),
+            });
+        }
+
         if let Some(last) = self.units.last() {
             let previous = last.top.get() + last.height.get();
             let next = unit.top.get() + unit.height.get();
@@ -836,27 +1003,4 @@ impl FlowUnits {
         let rest = self.units.split_off(at.min(self.units.len()));
         std::mem::replace(&mut self.units, rest)
     }
-}
-
-#[derive(Debug, PartialEq)]
-#[non_exhaustive]
-pub struct FragmentTree {
-    pub units: FlowUnits,
-
-    pub(crate) decorations: Vec<crate::layout::Decoration>,
-
-    pub(crate) borders_on_rows: usize,
-
-    pub(crate) borders_not_enclosing: usize,
-
-    pub(crate) trimmed_leading: (usize, f32),
-
-    pub(crate) escaped: crate::layout::Escapes,
-
-    pub(crate) overrun: (usize, f32),
-
-    pub(crate) refitted: (usize, f32),
-
-    pub canvas: Option<crate::contracts::Rgb>,
-    pub content_height: Length,
 }

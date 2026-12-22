@@ -4,8 +4,45 @@ use super::Warning;
 
 pub(crate) const MAX_LINK_TARGET_BYTES: usize = 8_192;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct FragmentSourceId(usize);
+
+impl FragmentSourceId {
+    pub(crate) const fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HrefReading<'a> {
+    Oversized,
+
+    Fragment(&'a str),
+
+    Other,
+}
+
+pub(crate) fn read_href(source: &str) -> HrefReading<'_> {
+    if source.len() > MAX_LINK_TARGET_BYTES {
+        return HrefReading::Oversized;
+    }
+    let trimmed = source.trim_matches(|character: char| character.is_ascii_whitespace());
+    match trimmed.strip_prefix('#') {
+        Some(fragment) => HrefReading::Fragment(fragment),
+        None => HrefReading::Other,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LinkTarget(Arc<str>);
+pub(crate) enum LinkTarget {
+    External(Arc<str>),
+
+    Fragment(FragmentSourceId),
+}
 
 impl LinkTarget {
     pub(crate) fn validate(
@@ -55,11 +92,14 @@ impl LinkTarget {
             refusals.disallowed_scheme = refusals.disallowed_scheme.saturating_add(1);
             return None;
         }
-        Some(Self(Arc::from(parsed.as_str())))
+        Some(Self::External(Arc::from(parsed.as_str())))
     }
 
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
+    pub(crate) fn external_str(&self) -> Option<&str> {
+        match self {
+            Self::External(spelling) => Some(spelling),
+            Self::Fragment(_) => None,
+        }
     }
 }
 
@@ -82,6 +122,15 @@ pub(crate) struct LinkRefusals {
 }
 
 impl LinkRefusals {
+    pub(crate) fn count_fragment_policy(&mut self, relative: usize, furniture: usize) {
+        self.relative = self.relative.saturating_add(relative);
+        self.furniture_unavailable = self.furniture_unavailable.saturating_add(furniture);
+    }
+
+    pub(crate) fn count_fragments(&mut self, unreachable: usize) {
+        self.fragment = self.fragment.saturating_add(unreachable);
+    }
+
     pub(crate) fn merge(&mut self, other: &Self) {
         self.fragment = self.fragment.saturating_add(other.fragment);
         self.relative = self.relative.saturating_add(other.relative);

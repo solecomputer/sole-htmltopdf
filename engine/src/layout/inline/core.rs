@@ -1,18 +1,21 @@
 use super::contracts::push_link_region;
+use super::pictures::{DrawnPicture, Picture, emit_alone, run_of};
+use super::tokens::{tokenize, tokenize_placed, words};
 use crate::contracts::{
     Band, BoxNode, Error, FlowFragment, FlowUnit, InlineContent, Length, TextAlign,
 };
-use crate::encoding;
 use crate::layout::blocks::Collapse;
 
+use super::atoms::{LaidAtom, lay_atom};
 use super::contracts::{BoxStyle, InlinePiece, Piece, Run, Token, assemble};
 
 impl Run {
-    fn ink_extent(&self) -> (f32, f32) {
-        self.authored_face.as_ref().map_or_else(
+    pub(super) fn ink_extent(&self) -> (f32, f32) {
+        let (above, below) = self.authored_face.as_ref().map_or_else(
             || self.face.ink_extent(self.font_size.get()),
             |face| face.ink_extent(self.font_size.get()),
-        )
+        );
+        (above + self.marks.raise, below - self.marks.raise)
     }
 }
 
@@ -28,6 +31,12 @@ impl Run {
             font_size: style.font_size,
             line_height: style.line_height,
             colour: style.colour,
+
+            marks: style.marks.clone(),
+            picture: None,
+            anchors: Vec::new(),
+            anchors_after: Vec::new(),
+            white_space: style.white_space,
         }
     }
 
@@ -36,25 +45,14 @@ impl Run {
         self.position(text).0
     }
 
-    fn position(&self, text: &str) -> (f32, Option<crate::font::PositionedRun>) {
+    pub(super) fn position(&self, text: &str) -> (f32, Option<crate::font::PositionedRun>) {
+        let unshaped = || crate::reader_text::measure(self.face, text, self.font_size.get());
         self.authored_face.as_ref().map_or_else(
-            || {
-                (
-                    self.face
-                        .measure(&encoding::to_winansi(text).bytes, self.font_size.get()),
-                    None,
-                )
-            },
+            || (unshaped(), None),
             |face| {
                 let positioned = face.shape(text, self.font_size.get());
                 (
-                    positioned.as_ref().map_or_else(
-                        || {
-                            self.face
-                                .measure(&encoding::to_winansi(text).bytes, self.font_size.get())
-                        },
-                        |run| run.advance,
-                    ),
+                    positioned.as_ref().map_or_else(unshaped, |run| run.advance),
                     positioned,
                 )
             },
@@ -67,7 +65,19 @@ pub(crate) fn gather(node: BoxNode, out: &mut Vec<InlinePiece>) {
         out.push(InlinePiece::Flex(Box::new(node)));
         return;
     }
+    if node.display == crate::contracts::Display::InlineBlock {
+        out.push(InlinePiece::InlineBlock(Box::new(node)));
+        return;
+    }
+
+    if let Some(anchor) = node.anchor {
+        out.push(InlinePiece::Mark(anchor));
+    }
     let style = BoxStyle {
+        lines: crate::contracts::LineLimits::default(),
+
+        marks: node.marks.clone(),
+        white_space: node.white_space,
         link: node.link,
         face: node.face,
         authored_face: node.authored_face,
@@ -80,6 +90,7 @@ pub(crate) fn gather(node: BoxNode, out: &mut Vec<InlinePiece>) {
 
         band: crate::contracts::Band::Canvas,
     };
+    let (width, max_width) = (node.width, node.max_width);
     let BoxNode {
         content, children, ..
     } = node;
@@ -89,64 +100,32 @@ pub(crate) fn gather(node: BoxNode, out: &mut Vec<InlinePiece>) {
         reason = "distinct cases whose bodies coincide; merging couples them"
     )]
     match content {
-        InlineContent::Text(text) => out.push(InlinePiece::Run(Run::of(&style, text))),
+        InlineContent::Text(text) => super::white_space::push_text(&style, text, out),
 
         InlineContent::ForcedBreak => out.push(InlinePiece::Break),
 
         InlineContent::Replaced(_) => {}
 
-        InlineContent::Placed(image) => out.push(InlinePiece::Image(image, style.link)),
+        InlineContent::Placed(image) => out.push(InlinePiece::Image(Picture::new(
+            image,
+            style.link,
+            width,
+            max_width,
+            style.font_size,
+        ))),
+
+        InlineContent::Vector(graphic) => out.push(InlinePiece::Image(Picture::vector(
+            graphic,
+            style.link,
+            width,
+            max_width,
+            style.font_size,
+        ))),
         InlineContent::Empty => {}
     }
     for child in children {
         gather(child, out);
     }
-}
-
-#[must_use]
-pub(crate) fn tokenize(runs: &[Run]) -> Vec<Token> {
-    let mut tokens: Vec<Token> = Vec::new();
-    let mut space_pending: Option<usize> = None;
-    for (index, run) in runs.iter().enumerate() {
-        debug_assert!(
-            run.link
-                .as_ref()
-                .is_none_or(|target| !target.as_str().is_empty()),
-            "only validated non-empty targets reach layout"
-        );
-
-        if run.text.starts_with(|c: char| c.is_ascii_whitespace()) {
-            space_pending.get_or_insert(index);
-        }
-        for (position, word) in run.text.split_ascii_whitespace().enumerate() {
-            let owner = if position > 0 {
-                Some(index)
-            } else {
-                space_pending
-            };
-            let (word_advance, word_positioned) = run.position(word);
-            let space_run = tokens.last().map(|token| token.run).or(owner);
-            let (space_advance, space_positioned) = space_run
-                .and_then(|space_run| runs.get(space_run))
-                .map_or((0.0, None), |owner| owner.position(" "));
-            tokens.push(Token {
-                run: index,
-                word: word.to_owned(),
-                space_before: owner.is_some() && !tokens.is_empty(),
-                space_owner: owner,
-                space_run,
-                word_advance,
-                word_positioned,
-                space_advance,
-                space_positioned,
-            });
-            space_pending = None;
-        }
-        if run.text.ends_with(|c: char| c.is_ascii_whitespace()) {
-            space_pending.get_or_insert(index);
-        }
-    }
-    tokens
 }
 
 fn emit_blank_line(
@@ -168,64 +147,6 @@ fn emit_blank_line(
     Ok(())
 }
 
-fn emit_image(
-    image: (
-        crate::contracts::PlacedImage,
-        Option<crate::contracts::LinkTarget>,
-    ),
-    block: &BoxStyle,
-    left: f32,
-    available: f32,
-    cursor: &mut f32,
-    pending: &mut Collapse,
-    sink: &mut crate::layout::contracts::Sink<'_>,
-) -> Result<(), Error> {
-    let (image, link) = image;
-
-    pending.flush_into(cursor);
-
-    let (used_width, used_height, refit) = fit_into(image.width, image.height, available);
-
-    let total = image.acquired_scale * refit;
-    if total < 1.0 {
-        sink.refitted.0 = sink.refitted.0.saturating_add(1);
-        if total < sink.refitted.1 {
-            sink.refitted.1 = total;
-        }
-    }
-    let top = Length::try_new(*cursor, "an image's top")?;
-    let height = Length::try_new(used_height, "an image's used height")?;
-    let flow_image = crate::contracts::FlowImage {
-        asset: image.asset,
-        x: Length::try_new(left, "an image's left edge")?,
-        y: top,
-        width: Length::try_new(used_width, "an image's used width")?,
-        height,
-    };
-    let flow_link = link.and_then(|target| {
-        crate::contracts::FlowLink::new(
-            target,
-            flow_image.x,
-            flow_image.y,
-            flow_image.width,
-            flow_image.height,
-        )
-    });
-    let unit = FlowUnit::image_with_link(top, height, block.band, flow_image, flow_link)?;
-    sink.units.push(unit)?;
-    *cursor += used_height;
-    Ok(())
-}
-
-fn fit_into(width: f32, height: f32, available: f32) -> (f32, f32, f32) {
-    if available <= 0.0 || width <= available {
-        return (width, height, 1.0);
-    }
-    let scale = available / width;
-
-    (available, height * scale, scale)
-}
-
 #[allow(clippy::too_many_arguments)]
 #[must_use = "formatting errors must be propagated"]
 pub(crate) fn emit_pieces(
@@ -237,35 +158,102 @@ pub(crate) fn emit_pieces(
     pending: &mut Collapse,
     sink: &mut crate::layout::contracts::Sink<'_>,
 ) -> Result<(), Error> {
+    let first = sink.units.len();
     if pieces
         .iter()
-        .any(|piece| matches!(piece, InlinePiece::Flex(_)))
+        .any(|piece| matches!(piece, InlinePiece::Flex(_) | InlinePiece::InlineBlock(_)))
     {
-        return emit_mixed_pieces(pieces, block, left, available, cursor, pending, sink);
+        emit_mixed_pieces(pieces, block, left, available, cursor, pending, sink)?;
+        sink.keep_lines(first, block.lines);
+        return Ok(());
     }
     let gathered = std::mem::take(pieces);
+    let alone = super::pictures::alone_on_their_lines(&gathered);
     let mut runs: Vec<Run> = Vec::new();
-    for piece in gathered {
+
+    let mut line_ended = false;
+
+    let mut carried: Vec<crate::fragments::AnchorId> = Vec::new();
+    for (piece, alone) in gathered.into_iter().zip(alone) {
         match piece {
-            InlinePiece::Run(run) => runs.push(run),
+            InlinePiece::Run(mut run) => {
+                run.anchors.append(&mut carried);
+                runs.push(run);
+            }
+            InlinePiece::Mark(anchor) => carried.push(anchor),
 
-            InlinePiece::Flex(_) => {}
+            InlinePiece::Flex(_) | InlinePiece::InlineBlock(_) => {}
 
-            InlinePiece::Image(image, link) => {
+            InlinePiece::Image(picture) if alone => {
                 emit_lines(&mut runs, block, left, available, cursor, pending, sink)?;
-                emit_image((image, link), block, left, available, cursor, pending, sink)?;
+
+                pend_marks(sink, std::mem::take(&mut carried), left)?;
+                emit_alone(picture, block, left, available, cursor, pending, sink)?;
+                line_ended = true;
+            }
+
+            InlinePiece::Image(picture) => {
+                let mut picture_run = run_of(block, picture);
+                picture_run.anchors.append(&mut carried);
+                runs.push(picture_run);
             }
             InlinePiece::Break => {
                 if tokenize(&runs).is_empty() {
-                    runs.clear();
-                    emit_blank_line(block, cursor, pending, sink)?;
+                    let mut marks = take_run_marks(&mut runs);
+                    marks.append(&mut carried);
+                    pend_marks(sink, marks, left)?;
+                    if !line_ended {
+                        emit_blank_line(block, cursor, pending, sink)?;
+                    }
                 } else {
+                    if let Some(last) = runs.last_mut() {
+                        last.anchors_after.append(&mut carried);
+                    }
                     emit_lines(&mut runs, block, left, available, cursor, pending, sink)?;
                 }
+                line_ended = false;
             }
         }
     }
-    emit_lines(&mut runs, block, left, available, cursor, pending, sink)
+
+    if !carried.is_empty() {
+        if let Some(last) = runs.last_mut() {
+            last.anchors_after.append(&mut carried);
+        } else {
+            let at = crate::contracts::Length::try_new(left, "a fragment mark's left edge")?;
+            for anchor in carried {
+                sink.units.mark_next(anchor, at);
+            }
+        }
+    }
+    emit_lines(&mut runs, block, left, available, cursor, pending, sink)?;
+    sink.keep_lines(first, block.lines);
+    Ok(())
+}
+
+fn pend_marks(
+    sink: &mut crate::layout::contracts::Sink<'_>,
+    marks: Vec<crate::fragments::AnchorId>,
+    left: f32,
+) -> Result<(), Error> {
+    if marks.is_empty() {
+        return Ok(());
+    }
+    let at = crate::contracts::Length::try_new(left, "a fragment mark's left edge")?;
+    for anchor in marks {
+        sink.units.mark_next(anchor, at);
+    }
+    Ok(())
+}
+
+fn take_run_marks(runs: &mut Vec<Run>) -> Vec<crate::fragments::AnchorId> {
+    let mut marks = Vec::new();
+    for run in runs.iter_mut() {
+        marks.append(&mut run.anchors);
+        marks.append(&mut run.anchors_after);
+    }
+    runs.clear();
+    marks
 }
 
 enum MixedItem {
@@ -314,14 +302,6 @@ impl MixedItem {
     }
 }
 
-struct LaidAtom {
-    units: Vec<FlowUnit>,
-    decorations: Vec<crate::layout::contracts::Decoration>,
-    height: f32,
-
-    baseline: f32,
-}
-
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -342,17 +322,18 @@ fn emit_mixed_pieces(
     let mut whitespace_pending = false;
     for piece in std::mem::take(pieces) {
         match piece {
+            InlinePiece::Mark(_) => {}
             InlinePiece::Run(run) => {
                 let run_index = runs.len();
 
                 let text = run.text.clone();
                 runs.push(run);
                 whitespace_pending |= text.starts_with(|c: char| c.is_ascii_whitespace());
-                for (position, word) in text.split_ascii_whitespace().enumerate() {
+                for (position, part, word) in words(&text) {
                     let item = MixedItem::Word {
                         run: run_index,
                         word: word.to_owned(),
-                        space_before: whitespace_pending || position > 0,
+                        space_before: part == 0 && (whitespace_pending || position > 0),
                     };
                     push_mixed(
                         item,
@@ -371,13 +352,25 @@ fn emit_mixed_pieces(
                 whitespace_pending |= text.ends_with(|c: char| c.is_ascii_whitespace());
             }
             InlinePiece::Flex(node) => {
-                let space_width = runs.last().map_or(0.0, |run| run.width_of(" "));
-                let item = MixedItem::Atom {
-                    width: crate::layout::flex::inline_width(&node, available)?,
-                    node,
-                    space_before: whitespace_pending,
-                    space_width,
-                };
+                let width = crate::layout::flex::inline_width(&node, available)?;
+                let item = atom_item(node, width, whitespace_pending, &runs);
+                push_mixed(
+                    item,
+                    &mut line,
+                    &mut line_width,
+                    &runs,
+                    block,
+                    left,
+                    available,
+                    cursor,
+                    pending,
+                    sink,
+                )?;
+                whitespace_pending = false;
+            }
+            InlinePiece::InlineBlock(node) => {
+                let width = crate::layout::intrinsic_width::inline_block_width(&node, available)?;
+                let item = atom_item(node, width, whitespace_pending, &runs);
                 push_mixed(
                     item,
                     &mut line,
@@ -411,7 +404,7 @@ fn emit_mixed_pieces(
                 }
                 whitespace_pending = false;
             }
-            InlinePiece::Image(image, image_link) => {
+            InlinePiece::Image(picture) => {
                 if !line.is_empty() {
                     place_mixed_line(
                         std::mem::take(&mut line),
@@ -426,15 +419,7 @@ fn emit_mixed_pieces(
                     )?;
                     line_width = 0.0;
                 }
-                emit_image(
-                    (image, image_link),
-                    block,
-                    left,
-                    available,
-                    cursor,
-                    pending,
-                    sink,
-                )?;
+                emit_alone(picture, block, left, available, cursor, pending, sink)?;
                 whitespace_pending = false;
             }
         }
@@ -445,6 +430,15 @@ fn emit_mixed_pieces(
         )?;
     }
     Ok(())
+}
+
+fn atom_item(node: Box<BoxNode>, width: f32, space_before: bool, runs: &[Run]) -> MixedItem {
+    MixedItem::Atom {
+        node,
+        width,
+        space_before,
+        space_width: runs.last().map_or(0.0, |run| run.width_of(" ")),
+    }
 }
 
 #[allow(
@@ -506,7 +500,7 @@ fn place_mixed_line(
 ) -> Result<(), Error> {
     pending.flush_into(cursor);
     let alignment = match block.text_align {
-        TextAlign::Left => 0.0,
+        TextAlign::Left | TextAlign::Justify => 0.0,
         TextAlign::Right => available - line_width,
         TextAlign::Center => (available - line_width) / 2.0,
     };
@@ -593,12 +587,16 @@ fn place_mixed_line(
                 let fragment = FlowFragment {
                     text,
                     x: Length::try_new(x, "placing text beside an inline flex atom")?,
-                    y: Length::try_new(text_baseline, "placing an atomic inline baseline")?,
+                    y: Length::try_new(
+                        text_baseline - style.marks.raise,
+                        "placing an atomic inline baseline",
+                    )?,
                     line_height: Length::try_new(text_height, "placing an atomic inline line")?,
                     font_size: style.font_size,
                     face: style.face,
                     positioned,
                     colour: style.colour,
+                    rules: style.marks.rules(width, None),
                 };
                 let mut links = Vec::new();
                 push_link_region(
@@ -629,6 +627,10 @@ fn place_mixed_line(
     sink.units.push(FlowUnit::inline_line(
         Length::try_new(top, "the top of a line with an inline flex atom")?,
         Length::try_new(line_height, "the height of a line with an inline flex atom")?,
+        Length::try_new(
+            top + line_baseline,
+            "the baseline of a line with an inline flex atom",
+        )?,
         block.band,
         flows,
     )?)?;
@@ -646,49 +648,6 @@ fn place_mixed_line(
     Ok(())
 }
 
-fn lay_atom(
-    node: BoxNode,
-    left: f32,
-    width: f32,
-    sink: &mut crate::layout::contracts::Sink<'_>,
-) -> Result<LaidAtom, Error> {
-    let mut units = crate::contracts::FlowUnits::new();
-    let mut decorations = Vec::new();
-    let mut cursor = 0.0_f32;
-    let mut pending = Collapse::default();
-    let mut local_sink = crate::layout::contracts::Sink {
-        units: &mut units,
-        usable: sink.usable,
-        sheet: sink.sheet,
-        escaped: sink.escaped,
-        overrun: sink.overrun,
-        refitted: sink.refitted,
-        decorations: &mut decorations,
-        ignored_borders: sink.ignored_borders,
-        not_enclosing: sink.not_enclosing,
-        trimmed_leading: sink.trimmed_leading,
-    };
-    crate::layout::blocks::place(
-        node,
-        crate::contracts::UsableWidth::span(left, width)?,
-        &mut cursor,
-        &mut pending,
-        &mut local_sink,
-        crate::layout::contracts::OwnBorder::Emit,
-    )?;
-    pending.flush_into(&mut cursor);
-    let baseline = units
-        .fragments()
-        .next()
-        .map_or(cursor, |fragment| fragment.y.get());
-    Ok(LaidAtom {
-        units: units.take_units(),
-        decorations,
-        height: cursor,
-        baseline,
-    })
-}
-
 fn emit_lines(
     runs: &mut Vec<Run>,
     block: &BoxStyle,
@@ -698,8 +657,20 @@ fn emit_lines(
     pending: &mut Collapse,
     sink: &mut crate::layout::contracts::Sink<'_>,
 ) -> Result<(), Error> {
-    let gathered = std::mem::take(runs);
-    let tokens = tokenize(&gathered);
+    let mut gathered = std::mem::take(runs);
+
+    let tallest = sink.usable.get() - block.line_height.get();
+    for picture in gathered.iter_mut().filter_map(|run| run.picture.as_mut()) {
+        picture.fit(available, tallest);
+    }
+    let (tokens, unplaced) = tokenize_placed(&gathered);
+
+    if !unplaced.is_empty() {
+        let at = crate::contracts::Length::try_new(left, "a fragment mark's left edge")?;
+        for anchor in unplaced {
+            sink.units.mark_next(anchor, at);
+        }
+    }
     if tokens.is_empty() {
         return Ok(());
     }
@@ -717,11 +688,17 @@ fn emit_lines(
 
     let mut line: Vec<&Token> = Vec::new();
     let mut line_width = 0.0_f32;
-    for token in &tokens {
+    for (position, token) in tokens.iter().enumerate() {
         let addition = width_of(token);
-        if !line.is_empty() && line_width + addition > available {
+        let after = tokens.get(position + 1..).unwrap_or_default();
+
+        let slack = if token.space_before { 0.0 } else { 0.01 };
+        if !line.is_empty()
+            && !token.keep
+            && line_width + super::tokens::unbroken(token, after, addition) > available + slack
+        {
             place_line(
-                &line, line_width, &gathered, block, left, available, cursor, sink,
+                &line, line_width, &gathered, block, left, available, cursor, true, sink,
             )?;
             line.clear();
             line_width = 0.0;
@@ -736,10 +713,23 @@ fn emit_lines(
     }
     if !line.is_empty() {
         place_line(
-            &line, line_width, &gathered, block, left, available, cursor, sink,
+            &line, line_width, &gathered, block, left, available, cursor, false, sink,
         )?;
     }
     Ok(())
+}
+
+#[must_use]
+fn tallest_baseline_offset(line: &[&Token], runs: &[Run], line_height: f32) -> f32 {
+    line.iter()
+        .filter_map(|token| runs.get(token.run))
+        .map(|run| {
+            run.authored_face.as_ref().map_or_else(
+                || run.face.baseline_offset(run.font_size.get(), line_height),
+                |face| face.baseline_offset(run.font_size.get(), line_height),
+            )
+        })
+        .fold(0.0_f32, f32::max)
 }
 
 #[allow(
@@ -754,13 +744,18 @@ fn place_line(
     left: f32,
     available: f32,
     cursor: &mut f32,
+    wrapped: bool,
     sink: &mut crate::layout::contracts::Sink<'_>,
 ) -> Result<(), Error> {
-    let offset = match block.text_align {
-        TextAlign::Left => 0.0,
-        TextAlign::Right => available - line_width,
-        TextAlign::Center => (available - line_width) / 2.0,
-    };
+    let line_width = line_width - super::tokens::hanging(line.iter().rev().copied());
+
+    let (offset, stretch) = super::pieces::align(
+        block.text_align,
+        line,
+        runs,
+        available - line_width,
+        wrapped,
+    );
 
     record_if_line_overruns(sink, left + offset, line_width);
 
@@ -769,16 +764,9 @@ fn place_line(
         .filter_map(|token| runs.get(token.run))
         .map(|run| run.line_height.get())
         .fold(0.0_f32, f32::max);
-    let baseline_offset = line
-        .iter()
-        .filter_map(|token| runs.get(token.run))
-        .map(|run| {
-            run.authored_face.as_ref().map_or_else(
-                || run.face.baseline_offset(run.font_size.get(), line_height),
-                |face| face.baseline_offset(run.font_size.get(), line_height),
-            )
-        })
-        .fold(0.0_f32, f32::max);
+    let baseline_offset = tallest_baseline_offset(line, runs, line_height);
+    let (line_height, baseline_offset) =
+        super::marks::make_room(line, runs, line_height, baseline_offset);
     let baseline = *cursor + baseline_offset;
 
     let usable = sink.usable.get();
@@ -803,44 +791,100 @@ fn place_line(
         sink.trimmed_leading.1 += trimmed;
     }
 
-    let links = build_line_links(line, runs, left + offset, baseline)?;
+    let mut links = build_line_links(line, runs, left + offset, baseline, stretch)?;
+    let mut images = Vec::new();
+    let mut vectors = Vec::new();
 
-    let pieces = assemble(line);
+    let pieces = assemble(line, stretch);
 
+    let marks = token_marks(line, left + offset, stretch, *cursor)?;
     let mut fragments = Vec::new();
     let mut x = left + offset;
-    for Piece {
-        run: run_index,
-        text,
-        positioned,
-        width,
-    } in pieces
-    {
+    for piece in pieces {
+        let rules = super::marks::rules_of(&piece, runs);
+        let Piece {
+            run: run_index,
+            text,
+            positioned,
+            width,
+            closing_space: _,
+        } = piece;
         let Some(run) = runs.get(run_index) else {
             continue;
         };
+        if let Some(picture) = &run.picture {
+            let (drawn, region) = picture.place(x, baseline - picture.height(), sink)?;
+            match drawn {
+                DrawnPicture::Image(image) => images.push(image),
+                DrawnPicture::Vector(vector) => vectors.push(vector),
+            }
+            links.extend(region);
+            x += width;
+            continue;
+        }
         fragments.push(FlowFragment {
             text,
             x: Length::try_new(x, "placing a fragment")?,
-            y: Length::try_new(baseline, "placing a fragment")?,
+            y: Length::try_new(baseline - run.marks.raise, "placing a fragment")?,
             line_height: Length::try_new(line_height, "placing a line")?,
             font_size: run.font_size,
             face: run.face,
             positioned,
             colour: run.colour,
+            rules,
         });
         x += width;
     }
-    sink.units.push(FlowUnit::line_with_links(
+
+    let line_baseline = (!fragments.is_empty() || !images.is_empty() || !vectors.is_empty())
+        .then(|| Length::try_new(baseline, "a line's baseline"))
+        .transpose()?;
+    let unit = FlowUnit::line_with_links(
         Length::try_new(*cursor, "the top of a line box")?,
         Length::try_new(line_height, "the height of a line box")?,
         block.band,
         fragments,
         links,
-    )?)?;
+    )?
+    .with_images(images)
+    .with_vectors(vectors)
+    .with_marks(marks)
+    .with_baseline(line_baseline);
+    sink.units.push(unit)?;
 
     *cursor += line_height;
     Ok(())
+}
+
+fn token_marks(
+    line: &[&Token],
+    start: f32,
+    stretch: f32,
+    top: f32,
+) -> Result<Vec<crate::contracts::FlowMark>, Error> {
+    let mut marks = Vec::new();
+    let mut mark_x = start;
+    for (position, token) in line.iter().enumerate() {
+        if position > 0 && token.space_before {
+            mark_x += token.space_advance + stretch;
+        }
+        for anchor in &token.marks_before {
+            marks.push(crate::contracts::FlowMark {
+                anchor: *anchor,
+                x: Length::try_new(mark_x, "placing a fragment mark")?,
+                y: Length::try_new(top, "placing a fragment mark")?,
+            });
+        }
+        mark_x += token.word_advance;
+        for anchor in &token.marks_after {
+            marks.push(crate::contracts::FlowMark {
+                anchor: *anchor,
+                x: Length::try_new(mark_x, "placing a fragment mark")?,
+                y: Length::try_new(top, "placing a fragment mark")?,
+            });
+        }
+    }
+    Ok(marks)
 }
 
 fn build_line_links(
@@ -848,11 +892,12 @@ fn build_line_links(
     runs: &[Run],
     mut x: f32,
     baseline: f32,
+    stretch: f32,
 ) -> Result<Vec<crate::contracts::FlowLink>, Error> {
     let mut links = Vec::new();
     for (position, token) in line.iter().enumerate() {
         if position > 0 && token.space_before {
-            let width = token.space_advance;
+            let width = token.space_advance + stretch;
             if let Some(owner) = token.space_owner.and_then(|index| runs.get(index)) {
                 push_link_region(
                     &mut links,
@@ -886,14 +931,5 @@ fn record_if_line_overruns(
     start: f32,
     advance: f32,
 ) {
-    let past_right = start + advance - sink.sheet.right();
-    let past_left = sink.sheet.left() - start;
-    let worst = past_right.max(past_left);
-    if worst <= 0.0 {
-        return;
-    }
-    sink.overrun.0 = sink.overrun.0.saturating_add(1);
-    if worst > sink.overrun.1 {
-        sink.overrun.1 = worst;
-    }
+    sink.overrun.record(start, start + advance, sink.sheet);
 }

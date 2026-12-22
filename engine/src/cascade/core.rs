@@ -1,3 +1,4 @@
+use super::CascadePolicy;
 use super::{
     ComputedStyle, Diagnostics, Dom, Error, FontSize, INITIAL_FONT_SIZE, INITIAL_MARGIN,
     SpacingEdges, StyledNode, StyledTree, Walk, Warning, css,
@@ -11,6 +12,8 @@ pub(crate) fn cascade_in_environment(
 
     medium: crate::contracts::MediaEnvironment,
     link_policy: crate::contracts::LinkPolicy,
+
+    rules: crate::contracts::CascadeRules,
 
     seed: Option<crate::contracts::RootSeed>,
 ) -> Result<(StyledTree, Vec<Warning>, crate::contracts::LinkRefusals), Error> {
@@ -29,7 +32,15 @@ pub(crate) fn cascade_in_environment(
         linked_texts,
         colours,
         medium,
-        link_policy,
+        CascadePolicy {
+            links: link_policy,
+            svg: crate::contracts::SvgDrawing::Undrawn,
+            column_gaps: rules.column_gaps(),
+            box_widths: rules.box_widths(),
+            presentational_hints: rules.presentational_hints(),
+            modern_sheet: rules.modern_sheet(),
+            table_height: rules.table_height(),
+        },
         seed,
         crate::contracts::SuppliedStylesheets::default(),
     )
@@ -41,7 +52,7 @@ pub(crate) fn cascade_with_supplied_sheets(
     linked_texts: Vec<Option<crate::contracts::AuthorSheet>>,
     colours: crate::contracts::Colours,
     medium: crate::contracts::MediaEnvironment,
-    link_policy: crate::contracts::LinkPolicy,
+    policy: CascadePolicy,
     seed: Option<crate::contracts::RootSeed>,
     supplied: crate::contracts::SuppliedStylesheets,
 ) -> Result<(StyledTree, Vec<Warning>, crate::contracts::LinkRefusals), Error> {
@@ -50,7 +61,7 @@ pub(crate) fn cascade_with_supplied_sheets(
         linked_texts,
         colours,
         medium,
-        link_policy,
+        policy,
         seed,
         &supplied.borrowed(),
     );
@@ -64,7 +75,7 @@ pub(crate) fn cascade_with_supplied_sheets(
         link_refusals,
     } = result?;
 
-    crate::css::merge_furniture(&mut styled.furniture, supplied_furniture);
+    styled.furniture.absorb(supplied_furniture);
     warnings.extend(supplied_warnings);
     Ok((styled, warnings, link_refusals))
 }
@@ -78,11 +89,14 @@ pub(crate) fn cascade_with_borrowed_sheets(
     linked_texts: Vec<Option<crate::contracts::AuthorSheet>>,
     colours: crate::contracts::Colours,
     medium: crate::contracts::MediaEnvironment,
-    link_policy: crate::contracts::LinkPolicy,
+    policy: CascadePolicy,
     seed: Option<crate::contracts::RootSeed>,
     supplied: &crate::contracts::BorrowedSuppliedStylesheets<'_>,
 ) -> Result<crate::contracts::CascadedBody, Error> {
     let style = initial_style(seed.as_ref())?;
+
+    let box_widths = policy.box_widths;
+    let modern_sheet = policy.modern_sheet;
 
     let Dom {
         root, sheets, base, ..
@@ -92,12 +106,12 @@ pub(crate) fn cascade_with_borrowed_sheets(
     let mut link_refusals = crate::contracts::LinkRefusals::default();
 
     let mut rules: Vec<css::Rule> = Vec::new();
-    let mut furniture = crate::contracts::Furniture::default();
+    let mut furniture = crate::contracts::PageFurniture::default();
     let mut author_page = crate::contracts::AuthorPage::default();
     let mut font_faces = Vec::new();
     let ua = css::parse_sheet(
         css::USER_AGENT_STYLESHEET,
-        &css::StylesheetContext::new(css::Origin::UserAgent, medium),
+        &css::StylesheetContext::new(css::Origin::UserAgent, medium, box_widths),
     );
 
     debug_assert!(
@@ -105,6 +119,18 @@ pub(crate) fn cascade_with_borrowed_sheets(
         "the user-agent stylesheet must parse cleanly"
     );
     rules.extend(ua.rules);
+
+    if modern_sheet == crate::contracts::ModernSheetRules::Admitted {
+        let modern = css::parse_sheet(
+            css::MODERN_DEFAULT_STYLESHEET,
+            &css::StylesheetContext::new(css::Origin::UserAgent, medium, box_widths),
+        );
+        debug_assert!(
+            modern.refused_selectors.is_empty() && modern.malformed.is_empty(),
+            "the modern default sheet must parse cleanly"
+        );
+        rules.extend(modern.rules);
+    }
 
     let mut linked_texts = linked_texts.into_iter();
     for sheet in sheets {
@@ -137,22 +163,24 @@ pub(crate) fn cascade_with_borrowed_sheets(
         let Some(source) = source else {
             continue;
         };
+
         let sheet = css::parse_sheet(
             &source.text,
-            &css::StylesheetContext::new(css::Origin::Author, medium),
+            &css::StylesheetContext::new(css::Origin::Author, medium, box_widths)
+                .with_base(source.base.clone()),
         );
         append_font_faces(&mut font_faces, &sheet, &source);
         merge_diagnostics(&mut diagnostics, &sheet);
 
         if sheet.page.seen {
-            crate::css::merge_furniture(&mut furniture, sheet.page.furniture);
             author_page.merge(sheet.page.author);
         }
+        furniture.add_sheet(sheet.page.furniture, sheet.contexts);
         diagnostics.refused.merge(&sheet.page.refused);
         diagnostics.translated.merge(&sheet.page.translated);
         rules.extend(sheet.rules);
     }
-    let mut supplied_furniture = crate::contracts::Furniture::default();
+    let mut supplied_furniture = crate::contracts::PageFurniture::default();
     let mut supplied_warnings = append_author_sheets(
         supplied.author,
         medium,
@@ -160,17 +188,46 @@ pub(crate) fn cascade_with_borrowed_sheets(
         &mut supplied_furniture,
         &mut author_page,
         &mut font_faces,
+        box_widths,
     );
     if let Some(user) = supplied.user {
-        supplied_warnings.extend(append_user_sheet(user, medium, &mut rules));
+        supplied_warnings.extend(append_user_sheet(user, medium, &mut rules, box_widths));
     }
 
+    let progression = progression_of(&root);
+    furniture.set_progression(progression);
+    supplied_furniture.set_progression(progression);
+    if progression == crate::contracts::Progression::RightToLeft {
+        if furniture.has_side_context() || supplied_furniture.has_side_context() {
+            diagnostics.page_selectors.record(
+                "@page :left or :right in a right-to-left document, whose pages are not reversed here: their boxes are not applied",
+            );
+        }
+
+        for (context, edge) in furniture
+            .side_margins_declared()
+            .into_iter()
+            .chain(supplied_furniture.side_margins_declared())
+        {
+            diagnostics.page_selectors.record(&format!(
+                "{} margin of @page {} in a right-to-left document: not applied",
+                edge.name(),
+                context.selector()
+            ));
+        }
+    }
+
+    let fragment_table = super::anchors::fragment_table(&root);
+    let mut fragment_sources = crate::fragments::FragmentSources::default();
+    fragment_sources.record_headings(fragment_table.headings());
     let styled = Walk::new(
         &rules,
         &mut diagnostics,
         colours,
-        link_policy,
+        policy,
         &mut link_refusals,
+        &fragment_table,
+        &mut fragment_sources,
     )
     .style_node(&root, &style, None)
     .unwrap_or(StyledNode {
@@ -179,7 +236,10 @@ pub(crate) fn cascade_with_borrowed_sheets(
         style,
         children: Vec::new(),
         image: None,
+        graphic: None,
         link: None,
+        anchor: None,
+        span: crate::contracts::ColumnSpan::ONE,
     });
     let warnings = diagnostics.into_warnings();
     Ok(crate::contracts::CascadedBody {
@@ -188,6 +248,7 @@ pub(crate) fn cascade_with_borrowed_sheets(
             author_page,
             font_faces,
             furniture,
+            fragments: fragment_sources,
             root: styled,
         },
         warnings,
@@ -218,6 +279,7 @@ fn merge_diagnostics(diagnostics: &mut Diagnostics, sheet: &css::Sheet) {
     let css::Sheet {
         rules: _,
         font_faces: _,
+        contexts: _,
         user_at_rules: _,
         unsupported,
         malformed,
@@ -241,27 +303,44 @@ fn merge_diagnostics(diagnostics: &mut Diagnostics, sheet: &css::Sheet) {
     diagnostics.translated.merge(translated);
 }
 
+fn progression_of(document: &crate::dom::Node) -> crate::contracts::Progression {
+    let is_rtl = document
+        .children
+        .borrow()
+        .iter()
+        .find(|child| child.tag() == Some("html"))
+        .and_then(|html| html.attr("dir"))
+        .is_some_and(|value| value.eq_ignore_ascii_case("rtl"));
+    if is_rtl {
+        crate::contracts::Progression::RightToLeft
+    } else {
+        crate::contracts::Progression::LeftToRight
+    }
+}
+
 fn append_author_sheets(
     author_sheets: &[crate::contracts::AuthorSheet],
     medium: crate::contracts::MediaEnvironment,
     rules: &mut Vec<css::Rule>,
-    furniture: &mut crate::contracts::Furniture,
+    furniture: &mut crate::contracts::PageFurniture,
     author_page: &mut crate::contracts::AuthorPage,
     font_faces: &mut Vec<crate::font::FaceRequest>,
+    box_widths: crate::contracts::BoxWidthRules,
 ) -> Vec<Warning> {
     let mut warnings = Vec::new();
     for supplied in author_sheets {
         let sheet = css::parse_sheet(
             &supplied.text,
-            &css::StylesheetContext::new(css::Origin::Author, medium),
+            &css::StylesheetContext::new(css::Origin::Author, medium, box_widths)
+                .with_base(supplied.base.clone()),
         );
         append_font_faces(font_faces, &sheet, supplied);
         let mut supplied_diagnostics = Diagnostics::default();
         merge_diagnostics(&mut supplied_diagnostics, &sheet);
         if sheet.page.seen {
-            crate::css::merge_furniture(furniture, sheet.page.furniture);
             author_page.merge(sheet.page.author);
         }
+        furniture.add_sheet(sheet.page.furniture, sheet.contexts);
         supplied_diagnostics.refused.merge(&sheet.page.refused);
         supplied_diagnostics
             .translated
@@ -286,10 +365,11 @@ fn append_user_sheet(
     supplied: &crate::contracts::UserSheet,
     medium: crate::contracts::MediaEnvironment,
     rules: &mut Vec<css::Rule>,
+    box_widths: crate::contracts::BoxWidthRules,
 ) -> Vec<Warning> {
     let sheet = css::parse_sheet(
         &supplied.text,
-        &css::StylesheetContext::new(css::Origin::User, medium),
+        &css::StylesheetContext::new(css::Origin::User, medium, box_widths),
     );
     let mut diagnostics = Diagnostics::default();
     merge_diagnostics(&mut diagnostics, &sheet);
@@ -323,11 +403,23 @@ fn initial_style(seed: Option<&crate::contracts::RootSeed>) -> Result<ComputedSt
             None => FontSize::try_new(INITIAL_FONT_SIZE)?,
         },
         margin: SpacingEdges::uniform(crate::contracts::Spacing::points(INITIAL_MARGIN)),
+        auto_margins: crate::contracts::AutoMargins::default(),
         padding: SpacingEdges::default(),
         line_height: crate::contracts::Spacing::em(css::NORMAL_LINE_HEIGHT),
+        column_count: None,
+        column_width: None,
+        column_gap: crate::contracts::ColumnGap::normal(),
         border: crate::contracts::BorderEdges::default(),
         width: crate::contracts::Width::Auto,
+        height: crate::contracts::Width::Auto,
         box_sizing: crate::contracts::BoxSizing::ContentBox,
+        page_breaks: crate::contracts::PageBreaks::default(),
+        list: crate::contracts::ListStyle::default(),
+        marks: crate::contracts::TextMarks::default(),
+        white_space: crate::contracts::WhiteSpace::Normal,
+        max_width: crate::contracts::Width::Auto,
+        min_width: crate::contracts::Width::Auto,
+        table: crate::contracts::TableStyle::default(),
         display: crate::contracts::Display::Block,
         flex_container: crate::contracts::FlexContainerStyle::default(),
         flex_item: crate::contracts::FlexItemStyle::default(),

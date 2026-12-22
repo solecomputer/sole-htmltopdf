@@ -1,60 +1,23 @@
 # sole-htmltopdf
 
-`sole-htmltopdf` is a serious Rust successor to wkhtmltopdf: a real attempt to
-replace a long-used project abandoned upstream, not merely wrap it or preserve
-it in amber. It already turns bounded, local, static HTML into PDF, recognises
-wkhtmltopdf 0.12.6's documented option grammar, and pairs that migration path
-with a modern rendering mode built to keep growing toward today's document
-needs. It is not yet a drop-in replacement.
-
 **Dual-mode HTML-to-PDF in Rust: a modern renderer that recognises the
 wkhtmltopdf 0.12.6 option grammar.** Built by [Sole Computer](https://sole.computer).
 
 Bring a wkhtmltopdf-shaped local, static-HTML invocation to a maintained Rust
-tool, or start fresh with a modern rendering mode. In version 0.0.2,
+tool, or start fresh with a modern rendering mode. In version 0.0.3,
 ordinary page inputs render in order, each starting fresh pages with shared
-options and continuous numbering. Unsupported requests and skipped bodies or
-covers are reported. The `sole-htmltopdf` package gives you the executable and
+options and continuous numbering. The `sole-htmltopdf` package gives you the executable and
 the `sole_htmltopdf` Rust API under one public name.
 
-This README describes version 0.0.2. Ordered complete-document inputs and
-`render_documents` are additions since 0.0.1; the examples below target 0.0.2.
+This README describes version 0.0.3. Ordered complete-document inputs and
+`render_documents` are additions since 0.0.1; the examples below target 0.0.3.
 
 Requires Rust 1.93 or newer.
-
-What 0.0.2 does not draw, and reports on standard error:
-- backgrounds, borders and table geometry inside a header or footer band;
-  images inside a band are replaced by their alt text;
-- list markers (bullets and numbering);
-- the text of a header or footer band taller or wider than its margin box: that
-  band is not drawn at that margin, and the warning says so; a larger top or
-  bottom margin shows a band too tall, and a wider page or narrower side margins
-  show one too wide;
-- the presentation of `<s>`, `<strike>`, `<del>`, `<u>`, `<ins>`, `<sup>`,
-  `<sub>`, `<q>`, `<pre>`, `<mark>`, `<small>`, `<center>` and similar
-  elements, which the warning names; form controls and embedded content
-  (`<input>`, `<select>`, `<svg>`, `<iframe>` and the like), also named;
-- the HTML attributes `color`, `size`, `face`, `noshade` and the layout
-  attributes already named in the warning;
-- a stylesheet declaration this version draws differently, such as a dashed
-  border drawn solid.
-
-`--strict` refuses a job with any of these. Hidden content (`hidden`,
-`dialog` without `open`, `datalist`) is not drawn, and a horizontal rule is.
-
-An output path may be a regular file, a file that does not exist yet, a
-symbolic link to a regular file, or the null device named directly. A named
-pipe, a directory, another device, a link to the null device, or a descriptor
-name such as `/dev/stdout` is refused; write to standard output with `-`. A
-descriptor name that reaches a pipe this program holds open for writing alone, such
-as `/dev/fd/3`, is written to; a pipe it also holds for reading, or holds for
-reading only, is refused. A pipe held for writing whose reader has already gone
-makes the program wait for a reader rather than fail.
 
 ## Get started
 
 ```sh
-cargo install sole-htmltopdf --version 0.0.2
+cargo install sole-htmltopdf --version 0.0.3
 sole-htmltopdf input.html output.pdf
 cat input.html | sole-htmltopdf - - > output.pdf
 sole-htmltopdf --strict --stylesheet print.css input.html output.pdf
@@ -70,8 +33,7 @@ sole-htmltopdf --quirks invoice.html invoice.pdf
 Input and output can each be a path or `-` for a pipeline. Use `--stylesheet`
 to add author CSS, `--asset-root` to grant a document access to one local
 resource tree, and `--strict` to make unsupported requests, incomplete mode
-bundles, and render warnings fail the job. Separate covers, TOC and per-object
-options remain unsupported. The command line
+bundles, and render warnings fail the job. The command line
 recognises wkhtmltopdf 0.12.6's documented option grammar; `--extended-help`
 states each option's disposition. In single-input jobs, CLI header/footer
 desugaring notices are printed but are not collected by `--strict`; independent
@@ -91,7 +53,7 @@ the default is Enabled. These additions are not in version 0.0.1.
 
 ```toml
 [dependencies]
-sole-htmltopdf = "0.0.2"
+sole-htmltopdf = "0.0.3"
 ```
 
 ```rust

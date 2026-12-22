@@ -13,7 +13,7 @@ pub(crate) struct LinkedStylesheets {
 pub(crate) struct CascadedBody {
     pub(crate) styled: super::StyledTree,
 
-    pub(crate) supplied_furniture: super::Furniture,
+    pub(crate) supplied_furniture: super::PageFurniture,
     pub(crate) warnings: Vec<super::Warning>,
     pub(crate) supplied_warnings: Vec<super::Warning>,
     pub(crate) link_refusals: super::LinkRefusals,
@@ -29,13 +29,21 @@ pub(crate) struct BandSettings<'a> {
     pub(crate) header_html: Option<&'a super::BandSource>,
     pub(crate) footer_html: Option<&'a super::BandSource>,
     pub(crate) media: super::MediaEnvironment,
+    pub(crate) internal_links: crate::contracts::InternalLinks,
+    pub(crate) column_gaps: crate::contracts::PercentColumnGaps,
+    pub(crate) box_widths: crate::contracts::BoxWidthRules,
+    pub(crate) presentational_hints: crate::contracts::PresentationalHintRules,
+    pub(crate) modern_sheet: crate::contracts::ModernSheetRules,
+    pub(crate) table_height: crate::contracts::TableHeightRules,
 }
 
 #[derive(Debug)]
 pub(crate) struct PreparedLayout {
     pub(crate) fragments: super::FragmentTree,
+
+    pub(crate) fragment_sources: crate::fragments::FragmentSources,
     pub(crate) intent: super::RenderingIntent,
-    pub(crate) furniture: super::Furniture,
+    pub(crate) furniture: super::PageFurniture,
     pub(crate) assets: super::Assets,
 }
 
@@ -88,10 +96,11 @@ pub(crate) struct PreparedDocument<'a> {
     pub(crate) occurrence: std::num::NonZeroUsize,
     pub(crate) pages: super::Pages,
     pub(crate) intent: super::RenderingIntent,
-    pub(crate) furniture: super::Furniture,
+    pub(crate) furniture: super::PageFurniture,
     pub(crate) assets: super::Assets,
     pub(crate) warnings: Vec<super::Warning>,
     pub(crate) link_refusals: super::LinkRefusals,
+    pub(crate) fragment_sources: crate::fragments::FragmentSources,
 }
 
 #[derive(Debug, Default)]
@@ -113,7 +122,7 @@ pub(crate) trait BandPreparation {
     fn compile(
         &self,
         sources: &LoadedBands<'_>,
-        furniture: &mut super::Furniture,
+        furnitures: &mut super::PageFurnitures,
         fonts: &crate::font::FontTable,
         work: &mut BandWork<'_>,
     ) -> super::Subdocuments;

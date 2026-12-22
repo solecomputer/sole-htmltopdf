@@ -18,6 +18,8 @@ pub struct PlacedFragment {
     pub(crate) positioned: Option<crate::font::PositionedRun>,
 
     pub colour: Rgb,
+
+    pub(crate) rules: Option<crate::contracts::TextRules>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -29,8 +31,13 @@ pub struct Page {
 
     pub(crate) images: Vec<PlacedPicture>,
 
+    pub(crate) vectors: Vec<PlacedVector>,
+
     pub(crate) links: Vec<PlacedLink>,
 
+    pub(crate) anchors: Vec<PlacedAnchor>,
+
+    pub(crate) backdrops: Vec<PlacedRect>,
     pub(crate) bands: Vec<PlacedRect>,
 
     pub(crate) decorations: Vec<PlacedRect>,
@@ -45,11 +52,27 @@ pub(crate) struct PlacedLink {
     pub(crate) height: Length,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlacedAnchor {
+    pub(crate) anchor: crate::fragments::AnchorId,
+    pub(crate) x: Length,
+    pub(crate) y: Length,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PlacedPicture {
     pub(crate) asset: usize,
     pub(crate) x: Length,
 
+    pub(crate) y: Length,
+    pub(crate) width: Length,
+    pub(crate) height: Length,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlacedVector {
+    pub(crate) graphic: std::sync::Arc<crate::contracts::VectorGraphic>,
+    pub(crate) x: Length,
     pub(crate) y: Length,
     pub(crate) width: Length,
     pub(crate) height: Length,
@@ -72,6 +95,8 @@ pub struct Pages {
     pub page_size: PageSize,
 
     pub canvas: Option<Rgb>,
+
+    pub(crate) frames: crate::contracts::ClassFrames,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

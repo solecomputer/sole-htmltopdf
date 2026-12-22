@@ -1,4 +1,6 @@
-use crate::contracts::{EXTERNAL_LINKS_DISABLE, EXTERNAL_LINKS_ENABLE};
+use crate::contracts::{
+    EXTERNAL_LINKS_DISABLE, EXTERNAL_LINKS_ENABLE, INTERNAL_LINKS_DISABLE, INTERNAL_LINKS_ENABLE,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Value {
@@ -313,19 +315,19 @@ pub(crate) const FLAGS: &[Flag] = &[
         long: "--outline",
         short: None,
         value: Value::None,
-        disposition: Disposition::Unsupported,
+        disposition: Disposition::Implemented,
     },
     Flag {
         long: "--no-outline",
         short: None,
         value: Value::None,
-        disposition: Disposition::Unsupported,
+        disposition: Disposition::Implemented,
     },
     Flag {
         long: "--outline-depth",
         short: None,
         value: Value::One("level"),
-        disposition: Disposition::Unsupported,
+        disposition: Disposition::Implemented,
     },
     Flag {
         long: "--allow",
@@ -466,13 +468,13 @@ pub(crate) const FLAGS: &[Flag] = &[
         long: "--disable-internal-links",
         short: None,
         value: Value::None,
-        disposition: Disposition::Unsupported,
+        disposition: Disposition::FinalTranslation(INTERNAL_LINKS_DISABLE),
     },
     Flag {
         long: "--enable-internal-links",
         short: None,
         value: Value::None,
-        disposition: Disposition::Unsupported,
+        disposition: Disposition::FinalTranslation(INTERNAL_LINKS_ENABLE),
     },
     Flag {
         long: "--disable-javascript",

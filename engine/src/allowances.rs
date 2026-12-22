@@ -142,6 +142,9 @@ pub(crate) enum JobPages {}
 pub(crate) enum PdfLinks {}
 
 #[derive(Debug)]
+pub(crate) enum PdfBookmarks {}
+
+#[derive(Debug)]
 pub(crate) enum SubsetBytes {}
 
 #[derive(Debug, Default)]

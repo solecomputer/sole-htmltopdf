@@ -10,6 +10,43 @@ pub enum RenderMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SvgDrawing {
+    Drawn,
+
+    Undrawn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PercentColumnGaps {
+    Admitted,
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BoxWidthRules {
+    Admitted,
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PresentationalHintRules {
+    Admitted,
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModernSheetRules {
+    Admitted,
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableHeightRules {
+    Admitted,
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SmartShrinking {
     On,
@@ -79,6 +116,8 @@ pub(crate) struct RenderingIntent {
     pub(crate) usable_height: UsableHeight,
 
     pub(crate) usable_width: UsableWidth,
+
+    pub(crate) frames: super::ClassFrames,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,6 +134,10 @@ impl UsableHeight {
             });
         }
         Ok(Self(height))
+    }
+
+    pub(crate) const fn unbounded() -> Self {
+        Self(f32::MAX)
     }
 
     pub(crate) const fn get(self) -> f32 {
@@ -146,5 +189,58 @@ impl UsableWidth {
             });
         }
         Ok(Self { left, right })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CascadeRules {
+    column_gaps: PercentColumnGaps,
+    box_widths: BoxWidthRules,
+    presentational_hints: PresentationalHintRules,
+    modern_sheet: ModernSheetRules,
+    table_height: TableHeightRules,
+}
+
+impl CascadeRules {
+    #[must_use]
+    pub(crate) fn new(
+        column_gaps: PercentColumnGaps,
+        box_widths: BoxWidthRules,
+        presentational_hints: PresentationalHintRules,
+        modern_sheet: ModernSheetRules,
+        table_height: TableHeightRules,
+    ) -> Self {
+        Self {
+            column_gaps,
+            box_widths,
+            presentational_hints,
+            modern_sheet,
+            table_height,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn column_gaps(self) -> PercentColumnGaps {
+        self.column_gaps
+    }
+
+    #[must_use]
+    pub(crate) fn box_widths(self) -> BoxWidthRules {
+        self.box_widths
+    }
+
+    #[must_use]
+    pub(crate) fn presentational_hints(self) -> PresentationalHintRules {
+        self.presentational_hints
+    }
+
+    #[must_use]
+    pub(crate) fn modern_sheet(self) -> ModernSheetRules {
+        self.modern_sheet
+    }
+
+    #[must_use]
+    pub(crate) fn table_height(self) -> TableHeightRules {
+        self.table_height
     }
 }

@@ -1,5 +1,5 @@
 use super::contracts::{Origin, Parsed, Rule, Sheet, SheetSyntax, StylesheetContext};
-use super::declarations::parse_declarations;
+use super::declarations::parse_declarations_in;
 use super::scan::{find_raw_delimiter, matching_brace, matching_raw_brace, without_comments};
 use cssparser::{Parser, ParserInput, Token};
 use std::borrow::Cow;
@@ -11,7 +11,9 @@ use std::borrow::Cow;
 pub(crate) fn parse_sheet(source: &str, context: &StylesheetContext) -> Sheet {
     let mut sheet = Sheet::default();
     let origin = context.origin();
+    let base = context.base();
     let medium = context.environment();
+    let box_widths = context.box_widths();
     let syntax = context.syntax();
     let source = match syntax {
         SheetSyntax::RetainedTypeOnly => Cow::Owned(without_comments(source)),
@@ -104,7 +106,12 @@ pub(crate) fn parse_sheet(source: &str, context: &StylesheetContext) -> Sheet {
             }
             if is_page_selector(name) {
                 if admitted {
-                    sheet.page_selectors.record(prelude);
+                    match page_context(name) {
+                        Some(context) => {
+                            append_context(&mut sheet, context, &without_comments(block));
+                        }
+                        None => sheet.page_selectors.record(prelude),
+                    }
                 }
                 continue;
             }
@@ -154,7 +161,7 @@ pub(crate) fn parse_sheet(source: &str, context: &StylesheetContext) -> Sheet {
             continue;
         }
 
-        append_rule(&mut sheet, prelude, block, origin);
+        append_rule(&mut sheet, prelude, block, origin, base, box_widths);
     }
     sheet
 }
@@ -316,15 +323,23 @@ fn user_at_rule(source: &str) -> UserAtRule {
     }
 }
 
-fn append_rule(sheet: &mut Sheet, prelude: &str, block: &str, origin: Origin) {
+fn append_rule(
+    sheet: &mut Sheet,
+    prelude: &str,
+    block: &str,
+    origin: Origin,
+    base: Option<&std::path::Path>,
+    box_widths: crate::contracts::BoxWidthRules,
+) {
     match crate::selector::parse_list(prelude) {
         Ok(selectors) => {
             let Parsed {
                 declarations,
+                names,
                 unsupported,
                 malformed,
                 translated,
-            } = parse_declarations(&without_comments(block));
+            } = parse_declarations_in(&without_comments(block), base, box_widths);
             sheet.unsupported.merge(&unsupported);
             sheet.malformed.merge(&malformed);
             sheet.translated.merge(&translated);
@@ -332,6 +347,7 @@ fn append_rule(sheet: &mut Sheet, prelude: &str, block: &str, origin: Origin) {
                 origin,
                 selectors,
                 declarations,
+                names,
             });
         }
         Err(()) => sheet.refused_selectors.record(prelude),
@@ -356,6 +372,12 @@ fn append_font_face(sheet: &mut Sheet, block: &str) {
                 sheet.unsupported.record(&what);
             }
         }
+        super::font_face::ParsedFace::Range(normal, bold, unsupported) => {
+            sheet.font_faces.extend([normal, bold]);
+            for what in unsupported {
+                sheet.unsupported.record(&what);
+            }
+        }
         super::font_face::ParsedFace::Malformed => sheet.malformed.record("@font-face"),
         super::font_face::ParsedFace::Unsupported(what) => {
             sheet.unsupported.record(&what);
@@ -373,6 +395,42 @@ fn append_page(sheet: &mut Sheet, block: &str) {
     sheet.page.seen = true;
     sheet.page.refused.merge(&rules.refused);
     sheet.page.translated.merge(&rules.translated);
+}
+
+fn page_context(name: &str) -> Option<crate::contracts::PageContext> {
+    let selector = name.get(4..)?.trim();
+    if selector.eq_ignore_ascii_case(":first") {
+        Some(crate::contracts::PageContext::First)
+    } else if selector.eq_ignore_ascii_case(":left") {
+        Some(crate::contracts::PageContext::Left)
+    } else if selector.eq_ignore_ascii_case(":right") {
+        Some(crate::contracts::PageContext::Right)
+    } else {
+        None
+    }
+}
+
+fn append_context(sheet: &mut Sheet, context: crate::contracts::PageContext, block: &str) {
+    let rules = super::page::parse_page_block(block);
+    let author = rules.author;
+    if author.size().is_some() {
+        sheet.unsupported.record_counted(
+            &format!(
+                "size in @page {}: a page context cannot change the document's size",
+                context.selector()
+            ),
+            1,
+        );
+    }
+    sheet.unsupported.merge(&rules.unsupported);
+    sheet.malformed.merge(&rules.malformed);
+    sheet.page.refused.merge(&rules.refused);
+    sheet.page.translated.merge(&rules.translated);
+    sheet.contexts.push(crate::contracts::ContextRule {
+        context,
+        furniture: rules.furniture,
+        margins: author.without_size(),
+    });
 }
 
 fn is_page_selector(name: &str) -> bool {

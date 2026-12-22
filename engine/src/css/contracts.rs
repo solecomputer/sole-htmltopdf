@@ -1,8 +1,10 @@
 use super::border;
 use super::border::SpecifiedColour;
-use crate::contracts::{FontStyle, TextAlign};
+use crate::contracts::{DecorationStyle, FontStyle, TextAlign};
 
 pub(crate) const USER_AGENT_STYLESHEET: &str = include_str!("../../data/ua.css");
+
+pub(crate) const MODERN_DEFAULT_STYLESHEET: &str = include_str!("../../data/ua_modern.css");
 
 pub(crate) const MAX_LENGTH_POINTS: f32 = 1_000_000.0;
 
@@ -14,15 +16,43 @@ pub(super) const SAMPLE_LIMIT: usize = 5;
 pub(crate) enum Property {
     FontSize(crate::contracts::Spacing),
 
-    Margin(crate::contracts::SpacingEdges),
+    Margin(crate::contracts::MarginEdges),
 
     Padding(crate::contracts::SpacingEdges),
+
+    MarginSide(crate::contracts::PageEdge, crate::contracts::MarginValue),
+
+    PaddingSide(crate::contracts::PageEdge, crate::contracts::Spacing),
     LineHeight(crate::contracts::Spacing),
+
+    ColumnCount(Option<u32>),
+
+    ColumnWidth(Option<crate::contracts::Spacing>),
+
+    Columns(Option<u32>, Option<crate::contracts::Spacing>),
     Width(crate::contracts::Width),
+    Height(crate::contracts::Width),
     BoxSizing(crate::contracts::BoxSizing),
     DisplayNone,
 
     DisplayListItem,
+
+    ListStyle(crate::contracts::ListStyleType),
+
+    ListStyleShorthand(
+        crate::contracts::ListStyleType,
+        crate::contracts::ListPosition,
+        crate::contracts::ListImage,
+    ),
+
+    ListStylePosition(crate::contracts::ListPosition),
+
+    ListStyleImage(crate::contracts::ListImage),
+    TextLines(crate::contracts::DecorationLines),
+    VerticalAlign(crate::contracts::VerticalAlign),
+    WhiteSpace(crate::contracts::WhiteSpace),
+    MinWidth(crate::contracts::Width),
+    MaxWidth(crate::contracts::Width),
     Display(crate::contracts::Display),
     FlexContainer(FlexContainerUpdate),
     FlexItem(FlexItemUpdate),
@@ -31,6 +61,8 @@ pub(crate) enum Property {
         names: std::sync::Arc<[String]>,
         fallback: crate::contracts::FontFamily,
     },
+
+    FontFamilyOfParent,
     FontWeight(crate::contracts::FontWeight),
     FontStyle(FontStyle),
 
@@ -39,8 +71,36 @@ pub(crate) enum Property {
     Color(SpecifiedColour),
 
     Border(border::Update),
+    BorderCollapse(crate::contracts::BorderModel),
 
-    BorderCollapseSeparate,
+    BorderSpacing(crate::contracts::Spacing, crate::contracts::Spacing),
+    BreakBefore(crate::contracts::PageBreak),
+    BreakAfter(crate::contracts::PageBreak),
+    BreakInside(crate::contracts::BreakInside),
+    Orphans(std::num::NonZeroUsize),
+    Widows(std::num::NonZeroUsize),
+
+    TextDecoration(DecorationValue),
+
+    TextDecorationColour(SpecifiedColour),
+
+    TextDecorationThickness(DecorationThickness),
+    TextDecorationStyle(DecorationStyle),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum DecorationThickness {
+    Auto,
+    Length(crate::contracts::Spacing),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DecorationValue {
+    pub(crate) lines: crate::contracts::DecorationLines,
+    pub(crate) colour: Option<SpecifiedColour>,
+    pub(crate) thickness: Option<DecorationThickness>,
+
+    pub(crate) style: DecorationStyle,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -50,8 +110,18 @@ pub(crate) enum FlexContainerUpdate {
     Justify(crate::contracts::FlexJustify),
     AlignItems(crate::contracts::FlexAlign),
     RowGap(crate::contracts::Spacing),
-    ColumnGap(crate::contracts::Spacing),
-    Gap(crate::contracts::Spacing, crate::contracts::Spacing),
+
+    ColumnGap(DeclaredGap),
+
+    Gap(crate::contracts::Spacing, DeclaredGap),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum DeclaredGap {
+    Normal,
+    Length(crate::contracts::Spacing),
+
+    Percent(f32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +153,11 @@ pub(super) const BACKGROUND_NAMING: border::Naming = border::Naming {
     keyword: "background-color",
 };
 
+pub(super) const DECORATION_NAMING: border::Naming = border::Naming {
+    value: "text-decoration colour",
+    keyword: "text-decoration",
+};
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum BackgroundValue {
     Transparent,
@@ -94,6 +169,8 @@ pub(crate) enum BackgroundValue {
 #[derive(Debug, Default)]
 pub(crate) struct Parsed {
     pub(crate) declarations: Vec<Declared>,
+
+    pub(crate) names: Vec<String>,
 
     pub(crate) unsupported: Sampled,
 
@@ -110,7 +187,11 @@ pub(crate) struct Sampled {
 
 impl Sampled {
     pub(crate) fn record(&mut self, what: &str) {
-        self.total = self.total.saturating_add(1);
+        self.record_counted(what, 1);
+    }
+
+    pub(crate) fn record_counted(&mut self, what: &str, count: usize) {
+        self.total = self.total.saturating_add(count);
         if self.samples.len() < SAMPLE_LIMIT && !self.samples.iter().any(|s| s == what) {
             self.samples.push(what.to_owned());
         }
@@ -160,6 +241,9 @@ enum SheetPolicy {
 pub(crate) struct StylesheetContext {
     environment: crate::contracts::MediaEnvironment,
     policy: SheetPolicy,
+    base: Option<std::path::PathBuf>,
+
+    box_widths: crate::contracts::BoxWidthRules,
 }
 
 impl StylesheetContext {
@@ -167,6 +251,7 @@ impl StylesheetContext {
     pub(crate) const fn new(
         origin: Origin,
         environment: crate::contracts::MediaEnvironment,
+        box_widths: crate::contracts::BoxWidthRules,
     ) -> Self {
         use crate::contracts::MediaResolution;
         let policy = match (origin, environment.resolution) {
@@ -187,7 +272,25 @@ impl StylesheetContext {
         Self {
             environment,
             policy,
+            base: None,
+            box_widths,
         }
+    }
+
+    #[must_use]
+    pub(crate) const fn box_widths(&self) -> crate::contracts::BoxWidthRules {
+        self.box_widths
+    }
+
+    #[must_use]
+    pub(crate) fn with_base(mut self, base: Option<std::path::PathBuf>) -> Self {
+        self.base = base;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn base(&self) -> Option<&std::path::Path> {
+        self.base.as_deref()
     }
 
     #[must_use]
@@ -222,6 +325,8 @@ pub(crate) struct Rule {
     pub(crate) origin: Origin,
     pub(crate) selectors: crate::selector::SelectorList,
     pub(crate) declarations: Vec<Declared>,
+
+    pub(crate) names: Vec<String>,
 }
 
 #[derive(Default)]
@@ -240,6 +345,8 @@ pub(crate) struct Sheet {
     pub(crate) page_selectors: Sampled,
 
     pub(crate) page: super::page::PageRules,
+
+    pub(crate) contexts: Vec<crate::contracts::ContextRule>,
 
     pub(crate) media_unsupported: Sampled,
 

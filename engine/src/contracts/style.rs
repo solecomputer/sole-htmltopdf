@@ -1,4 +1,4 @@
-use super::{Error, FontSize, Length};
+use super::{Error, FontSize, Length, PageSide};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgb {
@@ -101,16 +101,123 @@ impl BorderEdges {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum WhiteSpace {
+    #[default]
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+}
+
+impl WhiteSpace {
+    #[must_use]
+    pub(crate) fn keeps_newlines(self) -> bool {
+        match self {
+            Self::Pre | Self::PreWrap | Self::PreLine => true,
+            Self::Normal | Self::Nowrap => false,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn keeps_spaces(self) -> bool {
+        match self {
+            Self::Pre | Self::PreWrap => true,
+            Self::Normal | Self::Nowrap | Self::PreLine => false,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn wraps(self) -> bool {
+        match self {
+            Self::Normal | Self::PreWrap | Self::PreLine => true,
+            Self::Nowrap | Self::Pre => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ListStyleType {
+    #[default]
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ListPosition {
+    #[default]
+    Outside,
+
+    Inside,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum ListImage {
+    #[default]
+    None,
+
+    Url {
+        href: String,
+        base: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ListStyle {
+    pub(crate) marker: ListStyleType,
+
+    pub(crate) image: ListImage,
+
+    pub(crate) position: ListPosition,
+
+    pub(crate) item: bool,
+
+    pub(crate) start: Option<i32>,
+
+    pub(crate) value: Option<i32>,
+
+    pub(crate) reversed: bool,
+}
+
+pub(crate) const MAX_COLUMN_COUNT: u32 = 100;
+
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ComputedStyle {
     pub font_size: FontSize,
     pub margin: SpacingEdges,
+
+    pub(crate) auto_margins: AutoMargins,
     pub padding: SpacingEdges,
 
     pub line_height: Spacing,
+
+    pub column_count: Option<u32>,
+
+    pub column_width: Option<Spacing>,
+
+    pub column_gap: ColumnGap,
     pub width: Width,
     pub(crate) box_sizing: BoxSizing,
+
+    pub(crate) height: Width,
+    pub(crate) page_breaks: PageBreaks,
+    pub(crate) list: ListStyle,
+    pub(crate) marks: super::TextMarks,
+    pub(crate) white_space: WhiteSpace,
+
+    pub(crate) min_width: Width,
+
+    pub(crate) max_width: Width,
+    pub(crate) table: TableStyle,
     pub display: Display,
 
     pub(crate) flex_container: FlexContainerStyle,
@@ -130,6 +237,58 @@ pub struct ComputedStyle {
     pub paints: bool,
 
     pub colour: Rgb,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PageBreak {
+    #[default]
+    Auto,
+
+    Avoid,
+    Page,
+
+    Sided(PageSide),
+}
+
+impl PageBreak {
+    #[must_use]
+    pub(crate) fn forces(self) -> bool {
+        match self {
+            Self::Page | Self::Sided(_) => true,
+            Self::Auto | Self::Avoid => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct PageBreaks {
+    pub(crate) before: PageBreak,
+    pub(crate) after: PageBreak,
+    pub(crate) inside: BreakInside,
+
+    pub(crate) lines: LineLimits,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LineLimits {
+    pub(crate) orphans: std::num::NonZeroUsize,
+    pub(crate) widows: std::num::NonZeroUsize,
+}
+
+impl Default for LineLimits {
+    fn default() -> Self {
+        Self {
+            orphans: std::num::NonZeroUsize::MIN,
+            widows: std::num::NonZeroUsize::MIN,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BreakInside {
+    #[default]
+    Auto,
+    Avoid,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -163,11 +322,17 @@ pub enum Display {
 
     InlineFlex,
 
+    InlineBlock,
+
     Table,
 
     RowGroup,
     Row,
     Cell,
+
+    ColumnGroup,
+
+    Column,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -228,7 +393,6 @@ pub(crate) struct FlexContainerStyle {
     pub(crate) justify: FlexJustify,
     pub(crate) align_items: FlexAlign,
     pub(crate) row_gap: Spacing,
-    pub(crate) column_gap: Spacing,
 }
 
 impl Default for FlexContainerStyle {
@@ -238,7 +402,6 @@ impl Default for FlexContainerStyle {
             justify: FlexJustify::Start,
             align_items: FlexAlign::Stretch,
             row_gap: Spacing::points(0.0),
-            column_gap: Spacing::points(0.0),
         }
     }
 }
@@ -285,11 +448,139 @@ pub enum FontStyle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum BorderModel {
+    #[default]
+    Separate,
+    Collapse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CellAlign {
+    Top,
+    #[default]
+    Middle,
+    Bottom,
+    Baseline,
+}
+
+impl CellAlign {
+    #[must_use]
+    pub(crate) fn offset(self, free: f32) -> Option<f32> {
+        match self {
+            Self::Top => Some(0.0),
+            Self::Middle => Some(free.max(0.0) / 2.0),
+            Self::Bottom => Some(free.max(0.0)),
+            Self::Baseline => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TableStyle {
+    pub(crate) borders: BorderModel,
+    pub(crate) spacing_across: Spacing,
+    pub(crate) spacing_down: Spacing,
+    pub(crate) cell_align: CellAlign,
+}
+
+pub(crate) const DEFAULT_CELL_SPACING: f32 = 1.5;
+
+impl Default for TableStyle {
+    fn default() -> Self {
+        Self {
+            borders: BorderModel::Separate,
+            spacing_across: Spacing::points(DEFAULT_CELL_SPACING),
+            spacing_down: Spacing::points(DEFAULT_CELL_SPACING),
+            cell_align: CellAlign::Middle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextAlign {
     #[default]
     Left,
     Right,
     Center,
+    Justify,
+}
+
+impl ComputedStyle {
+    pub(crate) const fn set_margin_side(
+        &mut self,
+        edge: crate::contracts::PageEdge,
+        value: MarginValue,
+    ) {
+        match value {
+            MarginValue::Length(length) => {
+                self.margin.set(edge, length);
+                self.auto_margins.set(edge, false);
+            }
+            MarginValue::Auto => self.auto_margins.set(edge, true),
+        }
+    }
+
+    pub(crate) const fn set_margin_edges(&mut self, edges: MarginEdges) {
+        self.set_margin_side(crate::contracts::PageEdge::Top, edges.top);
+        self.set_margin_side(crate::contracts::PageEdge::Right, edges.right);
+        self.set_margin_side(crate::contracts::PageEdge::Bottom, edges.bottom);
+        self.set_margin_side(crate::contracts::PageEdge::Left, edges.left);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum MarginValue {
+    Length(Spacing),
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MarginEdges {
+    pub(crate) top: MarginValue,
+    pub(crate) right: MarginValue,
+    pub(crate) bottom: MarginValue,
+    pub(crate) left: MarginValue,
+}
+
+impl MarginEdges {
+    #[must_use]
+    pub(crate) const fn from_lengths(edges: SpacingEdges) -> Self {
+        Self {
+            top: MarginValue::Length(edges.top),
+            right: MarginValue::Length(edges.right),
+            bottom: MarginValue::Length(edges.bottom),
+            left: MarginValue::Length(edges.left),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct AutoMargins {
+    sides: u8,
+}
+
+impl AutoMargins {
+    #[must_use]
+    pub(crate) const fn get(self, edge: crate::contracts::PageEdge) -> bool {
+        self.sides & Self::bit(edge) != 0
+    }
+
+    pub(crate) const fn set(&mut self, edge: crate::contracts::PageEdge, value: bool) {
+        if value {
+            self.sides |= Self::bit(edge);
+        } else {
+            self.sides &= !Self::bit(edge);
+        }
+    }
+
+    const fn bit(edge: crate::contracts::PageEdge) -> u8 {
+        match edge {
+            crate::contracts::PageEdge::Top => 1,
+            crate::contracts::PageEdge::Right => 2,
+            crate::contracts::PageEdge::Bottom => 4,
+            crate::contracts::PageEdge::Left => 8,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -356,11 +647,96 @@ impl Spacing {
         }
     }
 
+    #[must_use]
+    pub(crate) fn is_negative(self) -> bool {
+        self.points < 0.0 || self.em < 0.0
+    }
+
     pub fn resolve(self, font_size: FontSize) -> Result<Length, Error> {
         Length::try_new(
             self.em.mul_add(font_size.get(), self.points),
             "resolving a relative length",
         )
+    }
+}
+
+const MAX_PERCENT_COLUMN_GAP: f32 = 1_000_000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GapFraction(f32);
+
+impl GapFraction {
+    #[must_use]
+    pub(crate) fn try_new(fraction: f32) -> Option<Self> {
+        (fraction.is_finite() && (0.0..=MAX_PERCENT_COLUMN_GAP / 100.0).contains(&fraction))
+            .then_some(Self(fraction))
+    }
+
+    #[must_use]
+    pub(crate) const fn get(self) -> f32 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColumnGap(GapRepr);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GapRepr {
+    Normal,
+    Length(Spacing),
+    Percent(GapFraction),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum GapValue {
+    Normal,
+    Length(Spacing),
+
+    Percent(f32),
+}
+
+impl ColumnGap {
+    #[must_use]
+    pub const fn normal() -> Self {
+        Self(GapRepr::Normal)
+    }
+
+    #[must_use]
+    pub fn try_length(spacing: Spacing) -> Option<Self> {
+        let finite = spacing.points.is_finite() && spacing.em.is_finite();
+        (finite && !spacing.is_negative()).then_some(Self(GapRepr::Length(spacing)))
+    }
+
+    #[must_use]
+    pub fn try_fraction(fraction: f32) -> Option<Self> {
+        GapFraction::try_new(fraction).map(|fraction| Self(GapRepr::Percent(fraction)))
+    }
+
+    #[must_use]
+    pub const fn value(self) -> GapValue {
+        match self.0 {
+            GapRepr::Normal => GapValue::Normal,
+            GapRepr::Length(spacing) => GapValue::Length(spacing),
+            GapRepr::Percent(fraction) => GapValue::Percent(fraction.get()),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn fraction(self) -> Option<GapFraction> {
+        match self.0 {
+            GapRepr::Percent(fraction) => Some(fraction),
+            GapRepr::Normal | GapRepr::Length(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn length(self) -> Option<Spacing> {
+        match self.0 {
+            GapRepr::Length(spacing) => Some(spacing),
+            GapRepr::Normal | GapRepr::Percent(_) => None,
+        }
     }
 }
 
@@ -394,6 +770,15 @@ impl SpacingEdges {
         }
     }
 
+    pub(crate) const fn set(&mut self, edge: crate::contracts::PageEdge, value: Spacing) {
+        match edge {
+            crate::contracts::PageEdge::Top => self.top = value,
+            crate::contracts::PageEdge::Right => self.right = value,
+            crate::contracts::PageEdge::Bottom => self.bottom = value,
+            crate::contracts::PageEdge::Left => self.left = value,
+        }
+    }
+
     pub fn resolve(self, font_size: FontSize) -> Result<Edges, Error> {
         Ok(Edges {
             top: self.top.resolve(font_size)?,
@@ -401,6 +786,31 @@ impl SpacingEdges {
             bottom: self.bottom.resolve(font_size)?,
             left: self.left.resolve(font_size)?,
         })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ColumnSpan(usize);
+
+impl ColumnSpan {
+    pub(crate) const MAX: usize = 1000;
+
+    pub(crate) const ONE: Self = Self(1);
+
+    #[must_use]
+    pub(crate) const fn clamped(count: usize) -> Self {
+        if count < 1 {
+            Self(1)
+        } else if count > Self::MAX {
+            Self(Self::MAX)
+        } else {
+            Self(count)
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn get(self) -> usize {
+        self.0
     }
 }
 
@@ -414,7 +824,13 @@ pub struct StyledNode {
 
     pub image: Option<ImageRequest>,
 
+    pub(crate) graphic: Option<std::sync::Arc<crate::contracts::VectorGraphic>>,
+
     pub(crate) link: Option<super::LinkTarget>,
+
+    pub(crate) anchor: Option<crate::fragments::AnchorId>,
+
+    pub(crate) span: ColumnSpan,
     pub children: Vec<StyledNode>,
 }
 
@@ -435,7 +851,9 @@ pub struct StyledTree {
     pub(crate) author_page: super::AuthorPage,
     pub(crate) font_faces: Vec<crate::font::FaceRequest>,
 
-    pub furniture: super::Furniture,
+    pub(crate) furniture: super::PageFurniture,
+
+    pub(crate) fragments: crate::fragments::FragmentSources,
     pub root: StyledNode,
 }
 

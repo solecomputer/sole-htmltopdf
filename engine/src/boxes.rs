@@ -1,4 +1,4 @@
-use crate::contracts::{BoxNode, BoxTree, StyledNode, StyledTree};
+use crate::contracts::{BoxNode, BoxTree, Spacing, StyledNode, StyledTree};
 
 pub(crate) fn build_with_fonts(
     styled: StyledTree,
@@ -6,16 +6,27 @@ pub(crate) fn build_with_fonts(
     fonts: Option<&crate::font::FontTable>,
 ) -> Result<BoxTree, crate::contracts::Error> {
     let mut inline_borders = 0_usize;
-    let mut shared_lines = 0_usize;
     let mut refused_text: Vec<(&'static str, String)> = Vec::new();
+    let mut unfound = Unfound::default();
     let canvas = canvas_of(&styled.root);
-    let mut styled = styled;
-    refuse_images_sharing_a_line(&mut styled.root, &mut shared_lines);
-    let root = build_node(styled.root, &mut inline_borders, fonts, &mut refused_text)?;
-
-    if shared_lines > 0 {
-        warnings.push(crate::contracts::Warning::ImageSharesItsLine {
-            count: shared_lines,
+    let mut root = build_node(
+        styled.root,
+        &mut inline_borders,
+        fonts,
+        &mut refused_text,
+        &mut unfound,
+    )?;
+    let mut clamped_spans = 0_usize;
+    clamp_grid(&mut root, &mut clamped_spans);
+    if clamped_spans > 0 {
+        warnings.push(crate::contracts::Warning::ColspanClamped {
+            count: clamped_spans,
+        });
+    }
+    if let Some(first) = unfound.first {
+        warnings.push(crate::contracts::Warning::FontFamiliesUnavailable {
+            count: unfound.count,
+            first,
         });
     }
 
@@ -44,51 +55,24 @@ pub(crate) fn build_with_fonts(
     Ok(BoxTree { root, canvas })
 }
 
-fn refuse_images_sharing_a_line(node: &mut StyledNode, refused: &mut usize) {
-    if inline_contributors(node) > 1 {
-        refuse_images_below(node, refused);
-    }
-    for child in &mut node.children {
-        refuse_images_sharing_a_line(child, refused);
-    }
+#[derive(Default)]
+struct Unfound {
+    count: usize,
+    first: Option<String>,
 }
 
-fn inline_contributors(node: &StyledNode) -> usize {
-    node.children
-        .iter()
-        .filter(|child| child.style.display == crate::contracts::Display::Inline)
-        .fold(0, |total, child| {
-            total.saturating_add(contributions_of(child))
-        })
-}
-
-fn contributions_of(node: &StyledNode) -> usize {
-    let own = usize::from(node.image.is_some())
-        + usize::from(node.tag.as_deref() == Some("br"))
-        + usize::from(
-            node.text
-                .as_deref()
-                .is_some_and(|text| !text.trim().is_empty()),
-        );
-    node.children
-        .iter()
-        .filter(|child| child.style.display == crate::contracts::Display::Inline)
-        .fold(own, |total, child| {
-            total.saturating_add(contributions_of(child))
-        })
-}
-
-fn refuse_images_below(node: &mut StyledNode, refused: &mut usize) {
-    for child in &mut node.children {
-        if child.style.display != crate::contracts::Display::Inline {
-            continue;
+impl Unfound {
+    fn note(&mut self, text: &str, families: &[String]) {
+        let settled = families
+            .iter()
+            .any(|name| crate::metrics::family_named(name).is_some());
+        if families.is_empty() || settled || text.trim().is_empty() {
+            return;
         }
-        if let Some(request) = child.image.take() {
-            *refused = refused.saturating_add(1);
-
-            child.text = request.alt.filter(|alt| !alt.is_empty());
+        self.count = self.count.saturating_add(1);
+        if self.first.is_none() {
+            self.first = Some(families.join(", ").chars().take(80).collect());
         }
-        refuse_images_below(child, refused);
     }
 }
 
@@ -112,11 +96,16 @@ fn canvas_of(root: &crate::contracts::StyledNode) -> Option<crate::contracts::Rg
     surface(html).or_else(|| named(html, "body").and_then(surface))
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one box literal and the resolution of each of its fields"
+)]
 fn build_node(
     mut node: StyledNode,
     inline_borders: &mut usize,
     fonts: Option<&crate::font::FontTable>,
     refused_text: &mut Vec<(&'static str, String)>,
+    unfound: &mut Unfound,
 ) -> Result<BoxNode, crate::contracts::Error> {
     let font_size = node.style.font_size;
     let flex_container = crate::contracts::BoxFlexContainer {
@@ -124,7 +113,8 @@ fn build_node(
         justify: node.style.flex_container.justify,
         align_items: node.style.flex_container.align_items,
         row_gap: node.style.flex_container.row_gap.resolve(font_size)?,
-        column_gap: node.style.flex_container.column_gap.resolve(font_size)?,
+
+        column_gap: column_gap_box(node.style.column_gap, font_size, Spacing::points(0.0))?,
     };
     let flex_item = crate::contracts::BoxFlexItem {
         grow: node.style.flex_item.grow,
@@ -149,25 +139,49 @@ fn build_node(
     } else {
         node.style.border
     };
-    let content = match (node.tag.as_deref(), node.text.take(), node.image.take()) {
-        (Some("br"), _, _) => crate::contracts::InlineContent::ForcedBreak,
-        (_, _, Some(request)) => crate::contracts::InlineContent::Replaced(Box::new(request)),
-        (_, Some(text), _) => crate::contracts::InlineContent::Text(text),
-        (_, None, _) => crate::contracts::InlineContent::Empty,
+
+    let content = match (
+        node.tag.as_deref(),
+        node.text.take(),
+        node.image.take(),
+        node.graphic.take(),
+    ) {
+        (Some("br"), _, _, _) => crate::contracts::InlineContent::ForcedBreak,
+        (_, _, _, Some(graphic)) => crate::contracts::InlineContent::Vector(graphic),
+        (_, _, Some(request), None) => crate::contracts::InlineContent::Replaced(Box::new(request)),
+        (_, Some(text), _, None) => crate::contracts::InlineContent::Text(text),
+        (_, None, _, None) => crate::contracts::InlineContent::Empty,
     };
     let authored_face = if let crate::contracts::InlineContent::Text(text) = &content {
         if let Err(reason) = crate::font::text_admission(text) {
-            refused_text.push((reason, text.clone()));
+            let asked = fonts.is_some_and(|fonts| {
+                fonts
+                    .select(
+                        &node.style.font_families,
+                        node.style.font_weight,
+                        node.style.font_style,
+                    )
+                    .is_some()
+            });
+            if asked {
+                refused_text.push((reason, text.clone()));
+            } else {
+                unfound.note(text, &node.style.font_families);
+            }
             None
         } else {
-            fonts.and_then(|fonts| {
+            let face = fonts.and_then(|fonts| {
                 fonts.select_for_text(
                     &node.style.font_families,
                     node.style.font_weight,
                     node.style.font_style,
                     text,
                 )
-            })
+            });
+            if face.is_none() {
+                unfound.note(text, &node.style.font_families);
+            }
+            face
         }
     } else {
         fonts.and_then(|fonts| {
@@ -178,19 +192,41 @@ fn build_node(
             )
         })
     };
+    let declared_cell_height = cell_declared_height(&node.style, font_size)?;
+    let declared_table_height = table_declared_height(&node.style, font_size)?;
+
+    let column_span = if node.style.display == crate::contracts::Display::Cell {
+        node.span
+    } else {
+        crate::contracts::ColumnSpan::ONE
+    };
     Ok(BoxNode {
         link: node.link,
+        anchor: node.anchor,
 
         content,
         font_size,
         margin: node.style.margin.resolve(font_size)?,
+        auto_margins: node.style.auto_margins,
         padding: node.style.padding.resolve(font_size)?,
 
         border,
         line_height: node.style.line_height.resolve(font_size)?,
+        column_count: node.style.column_count,
+
+        column_width: node
+            .style
+            .column_width
+            .map(|width| width.resolve(font_size))
+            .transpose()?,
+        column_gap: column_gap_box(node.style.column_gap, font_size, Spacing::em(1.0))?,
 
         width: node.style.width,
         box_sizing: node.style.box_sizing,
+        declared_cell_height,
+        column_span,
+        declared_table_height,
+        page_breaks: node.style.page_breaks,
         display: node.style.display,
         flex_container,
         flex_item,
@@ -204,12 +240,283 @@ fn build_node(
         authored_face,
 
         colour: node.style.colour,
+        marks: node.style.marks,
+        white_space: node.style.white_space,
+        max_width: node.style.max_width,
+        min_width: node.style.min_width,
+        table: node.style.table,
         surface: node.style.surface,
         paints: node.style.paints,
-        children: node
-            .children
-            .into_iter()
-            .map(|child| build_node(child, inline_borders, fonts, refused_text))
-            .collect::<Result<Vec<_>, _>>()?,
+        marker: None,
+        children: build_node_children(
+            node.style.display,
+            node.children,
+            &node.style.list,
+            inline_borders,
+            fonts,
+            refused_text,
+            unfound,
+        )?,
     })
+}
+
+fn build_node_children(
+    display: crate::contracts::Display,
+    children: Vec<StyledNode>,
+    parent: &crate::contracts::ListStyle,
+    inline_borders: &mut usize,
+    fonts: Option<&crate::font::FontTable>,
+    refused_text: &mut Vec<(&'static str, String)>,
+    unfound: &mut Unfound,
+) -> Result<Vec<BoxNode>, crate::contracts::Error> {
+    use crate::contracts::Display;
+    if display != Display::Table {
+        return build_children(
+            children,
+            parent,
+            inline_borders,
+            fonts,
+            refused_text,
+            unfound,
+        );
+    }
+    let mut columns: Vec<BoxNode> = Vec::new();
+    let mut rest: Vec<StyledNode> = Vec::new();
+    for child in children {
+        match child.style.display {
+            Display::Column => push_column(
+                child,
+                &mut rest,
+                &mut columns,
+                inline_borders,
+                fonts,
+                refused_text,
+                unfound,
+            )?,
+            Display::ColumnGroup => {
+                let mut group = child;
+                let (cols, others): (Vec<StyledNode>, Vec<StyledNode>) =
+                    std::mem::take(&mut group.children)
+                        .into_iter()
+                        .partition(|node| node.style.display == Display::Column);
+                rest.extend(others);
+                if cols.is_empty() {
+                    push_column(
+                        group,
+                        &mut rest,
+                        &mut columns,
+                        inline_borders,
+                        fonts,
+                        refused_text,
+                        unfound,
+                    )?;
+                } else {
+                    for column in cols {
+                        push_column(
+                            column,
+                            &mut rest,
+                            &mut columns,
+                            inline_borders,
+                            fonts,
+                            refused_text,
+                            unfound,
+                        )?;
+                    }
+                }
+            }
+            Display::Block
+            | Display::Inline
+            | Display::Flex
+            | Display::InlineFlex
+            | Display::InlineBlock
+            | Display::Table
+            | Display::RowGroup
+            | Display::Row
+            | Display::Cell => rest.push(child),
+        }
+    }
+    columns.extend(build_children(
+        rest,
+        parent,
+        inline_borders,
+        fonts,
+        refused_text,
+        unfound,
+    )?);
+    Ok(columns)
+}
+
+fn push_column(
+    mut column: StyledNode,
+    rest: &mut Vec<StyledNode>,
+    out: &mut Vec<BoxNode>,
+    inline_borders: &mut usize,
+    fonts: Option<&crate::font::FontTable>,
+    refused_text: &mut Vec<(&'static str, String)>,
+    unfound: &mut Unfound,
+) -> Result<(), crate::contracts::Error> {
+    let span = column.span;
+    rest.append(&mut column.children);
+    let built = build_node(column, inline_borders, fonts, refused_text, unfound)?;
+    push_columns(built, span, out);
+    Ok(())
+}
+
+fn clamp_grid(node: &mut BoxNode, clamped: &mut usize) {
+    if node.display == crate::contracts::Display::Row {
+        clamp_row(&mut node.children, clamped);
+    }
+    for child in &mut node.children {
+        clamp_grid(child, clamped);
+    }
+}
+
+fn clamp_row(cells: &mut [BoxNode], clamped: &mut usize) {
+    let bound = crate::contracts::ColumnSpan::MAX;
+    let mut start = 0_usize;
+    for cell in cells
+        .iter_mut()
+        .filter(|cell| cell.display == crate::contracts::Display::Cell)
+    {
+        let requested = cell.column_span.get();
+        let room = bound.saturating_sub(start).max(1);
+        let effective = requested.min(room);
+        if effective != requested {
+            cell.column_span = crate::contracts::ColumnSpan::clamped(effective);
+            *clamped = clamped.saturating_add(1);
+        }
+        start = start.saturating_add(effective);
+    }
+}
+
+fn push_columns(mut built: BoxNode, span: crate::contracts::ColumnSpan, out: &mut Vec<BoxNode>) {
+    built.display = crate::contracts::Display::Column;
+    for _ in 1..span.get() {
+        out.push(built.clone());
+    }
+    out.push(built);
+}
+
+fn build_children(
+    children: Vec<StyledNode>,
+    parent: &crate::contracts::ListStyle,
+    inline_borders: &mut usize,
+    fonts: Option<&crate::font::FontTable>,
+    refused_text: &mut Vec<(&'static str, String)>,
+    unfound: &mut Unfound,
+) -> Result<Vec<BoxNode>, crate::contracts::Error> {
+    let mut numbering = if parent.reversed {
+        let items = children
+            .iter()
+            .filter(|child| child.style.list.item)
+            .count();
+        crate::list_markers::Numbering::reversed(parent.start, items)
+    } else {
+        crate::list_markers::Numbering::starting(parent.start)
+    };
+    children
+        .into_iter()
+        .map(|child| {
+            let list = &child.style.list;
+            let text = list
+                .item
+                .then(|| numbering.take(list.value))
+                .and_then(|number| crate::list_markers::text(list.marker, number));
+            let glyph = text.map(|text| {
+                let authored_face = fonts.and_then(|fonts| {
+                    fonts.select_for_text(
+                        &child.style.font_families,
+                        child.style.font_weight,
+                        child.style.font_style,
+                        &text,
+                    )
+                });
+                let shape =
+                    crate::list_markers::shape(list.marker).filter(|_| authored_face.is_none());
+
+                let text = if shape.is_some() {
+                    "\u{2022}".to_owned()
+                } else {
+                    if authored_face.is_none() {
+                        unfound.note(&text, &child.style.font_families);
+                    }
+                    text
+                };
+                crate::contracts::MarkerGlyph {
+                    text,
+                    authored_face,
+                    shape,
+                }
+            });
+
+            let marker = match &list.image {
+                crate::contracts::ListImage::Url { href, base } if list.item => {
+                    Some(crate::contracts::BoxMarker {
+                        content: crate::contracts::MarkerContent::Pending {
+                            request: crate::contracts::ImageRequest {
+                                source: href.clone(),
+                                alt: None,
+                                width: None,
+                                height: None,
+                            },
+
+                            base: base.clone(),
+                            fallback: glyph,
+                        },
+                        placement: list.position,
+                    })
+                }
+                crate::contracts::ListImage::Url { .. } | crate::contracts::ListImage::None => {
+                    glyph.map(|glyph| crate::contracts::BoxMarker {
+                        content: crate::contracts::MarkerContent::Glyph(glyph),
+                        placement: list.position,
+                    })
+                }
+            };
+            let mut built = build_node(child, inline_borders, fonts, refused_text, unfound)?;
+            built.marker = marker;
+            Ok(built)
+        })
+        .collect()
+}
+
+fn column_gap_box(
+    gap: crate::contracts::ColumnGap,
+    font_size: crate::contracts::FontSize,
+    normal: Spacing,
+) -> Result<crate::contracts::ColumnGapBox, crate::contracts::Error> {
+    if let Some(fraction) = gap.fraction() {
+        return Ok(crate::contracts::ColumnGapBox::Percent(fraction));
+    }
+
+    let spacing = gap.length().unwrap_or(normal);
+    Ok(crate::contracts::ColumnGapBox::Length(
+        spacing.resolve(font_size)?,
+    ))
+}
+
+fn table_declared_height(
+    style: &crate::contracts::ComputedStyle,
+    font_size: crate::contracts::FontSize,
+) -> Result<Option<f32>, crate::contracts::Error> {
+    if style.display != crate::contracts::Display::Table {
+        return Ok(None);
+    }
+    let crate::contracts::Width::Fixed(spacing) = style.height else {
+        return Ok(None);
+    };
+    Ok(Some(spacing.resolve(font_size)?.get()))
+}
+
+fn cell_declared_height(
+    style: &crate::contracts::ComputedStyle,
+    font_size: crate::contracts::FontSize,
+) -> Result<Option<f32>, crate::contracts::Error> {
+    if style.display != crate::contracts::Display::Cell {
+        return Ok(None);
+    }
+    let crate::contracts::Width::Fixed(spacing) = style.height else {
+        return Ok(None);
+    };
+    Ok(Some(spacing.resolve(font_size)?.get()))
 }

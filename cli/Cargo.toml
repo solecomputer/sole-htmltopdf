@@ -18,7 +18,7 @@ name = "sole-htmltopdf"
 path = "src/main.rs"
 
 [dependencies]
-sole-htmltopdf-engine = { path = "../engine", version = "0.0.2" }
+sole-htmltopdf-engine = { path = "../engine", version = "0.0.3" }
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]

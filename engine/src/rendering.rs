@@ -52,9 +52,10 @@ pub fn render(
     let (styled, mut link_refusals) =
         cascade_body(dom, host, &options, medium, prepared.sheets, &mut warnings)?;
     let crate::contracts::PreparedLayout {
-        fragments,
+        mut fragments,
+        fragment_sources,
         intent,
-        mut furniture,
+        furniture,
         assets,
     } = body_preparer(&options).prepare(
         styled,
@@ -64,7 +65,7 @@ pub fn render(
         &mut warnings,
     )?;
 
-    crate::css::merge_furniture(&mut furniture, options.furniture.clone());
+    let mut furnitures = crate::contracts::PageFurnitures::new(&furniture, &options.furniture);
 
     let band_settings = BandSettings {
         max_input_bytes: options.max_input_bytes,
@@ -75,12 +76,18 @@ pub fn render(
         header_html: options.header_html.as_ref(),
         footer_html: options.footer_html.as_ref(),
         media: medium.unzoomed(),
+        internal_links: options.internal_links,
+        column_gaps: crate::intent::percent_column_gaps(&options),
+        box_widths: crate::intent::box_width_rules(&options),
+        presentational_hints: crate::intent::presentational_hint_rules(&options),
+        modern_sheet: crate::intent::modern_sheet_rules(&options),
+        table_height: crate::intent::table_height_rules(&options),
     };
     refuse_network_bands(&band_settings)?;
     let subdocuments = read_band_sources(
         &band_settings,
         host,
-        &mut furniture,
+        &mut furnitures,
         &assets.fonts,
         prepared.caller_bytes,
         &mut warnings,
@@ -89,13 +96,17 @@ pub fn render(
 
     let document_facts = document_facts(&options);
 
+    let escaped = std::mem::take(&mut fragments.escaped);
+    let overrun = std::mem::take(&mut fragments.overrun);
     let mut pages = paginate::paginate(
         fragments,
+        furniture.progression(),
         intent.layout_page,
-        intent.layout_margin,
-        intent.usable_height,
+        intent.frames,
         &mut warnings,
     )?;
+    let paper = shared_paper(&intent, &classes_in_use(&pages))?;
+    warn_if_boxes_left_the_sheet(&escaped, &overrun, paper, &intent, &mut warnings);
 
     let completed = crate::contracts::CompletedRanges::try_from_pages(std::iter::once(&pages))
         .ok_or(Error::InvalidPageSpan)?;
@@ -103,7 +114,7 @@ pub fn render(
 
     stamp_furniture(
         &mut pages,
-        &furniture,
+        furnitures,
         &subdocuments,
         intent.usable_height,
         &intent,
@@ -117,11 +128,30 @@ pub fn render(
     )?;
 
     let output_policy = OutputPolicy::from_options(&options);
+    let destinations = crate::fragments::resolve_document(
+        &fragment_sources,
+        &pages.pages,
+        options.internal_links,
+        &mut link_refusals,
+    );
 
+    let bookmarks = crate::bookmarks::outline(
+        fragment_sources.headings(),
+        &pages.pages,
+        options.bookmarks,
+        options.bookmark_depth,
+    );
     let title = options.title;
-    finish_pages(
+    let display_list = display::build(
         pages,
-        &intent,
+        intent.physical_page,
+        intent.layout_margin.left,
+        intent.output,
+        &destinations,
+        bookmarks,
+    )?;
+    finish(
+        display_list,
         title.as_deref(),
         &assets,
         warnings,
@@ -153,32 +183,6 @@ pub fn render_documents(
     crate::contracts::document_job(&options, host, &body, decisions).render(inputs, sheets)
 }
 
-#[must_use = "render finalization errors must be handled"]
-fn finish_pages(
-    pages: crate::contracts::Pages,
-    intent: &crate::contracts::RenderingIntent,
-    title: Option<&str>,
-    assets: &crate::contracts::Assets,
-    warnings: Vec<Warning>,
-    link_refusals: LinkRefusals,
-    output_policy: OutputPolicy,
-) -> Result<RenderOutcome, Error> {
-    let display_list = display::build(
-        pages,
-        intent.physical_page,
-        intent.layout_margin,
-        intent.output,
-    )?;
-    Ok(finish(
-        display_list,
-        title,
-        assets,
-        warnings,
-        link_refusals,
-        output_policy,
-    ))
-}
-
 fn acquire_fonts(
     font_faces: Vec<crate::font::FaceRequest>,
     host: &impl RenderHost,
@@ -199,12 +203,14 @@ fn acquire_fonts(
 fn resolve_page_intent(
     options: &RenderOptions,
     author_page: crate::contracts::AuthorPage,
+    furniture: &crate::contracts::PageFurniture,
     warnings: &mut Vec<Warning>,
 ) -> Result<crate::contracts::RenderingIntent, Error> {
     let baseline = options.baseline_page_geometry();
     let author_requested = author_page.has_refusable_geometry();
     let (selected, author_contributed) = options.authored_page_geometry(author_page);
-    let selected = if matches!(options.mode, crate::contracts::RenderMode::Modern) {
+    let modern = matches!(options.mode, crate::contracts::RenderMode::Modern);
+    let selected = if modern {
         selected
     } else {
         if author_requested {
@@ -214,16 +220,147 @@ fn resolve_page_intent(
         }
         baseline
     };
-    match intent::resolve(options, selected.size, selected.margin) {
-        Ok(intent) => Ok(intent),
+    let (margins, not_applied) =
+        page_class_margins(options, author_page, furniture, selected, modern);
+    match intent::resolve_frames(options, selected.size, margins) {
+        Ok(intent) => {
+            note_margins_not_applied(not_applied, warnings);
+            Ok(intent)
+        }
         Err(Error::PageMarginsExceedPage { .. }) if author_contributed => {
             warnings.push(Warning::AuthorPageIgnored {
-                reason: "the authored size and margins leave no usable content area; caller/default geometry was used",
+                reason: "the authored size and margins leave no usable content area; the caller's or default base geometry was used, with each page-context margin that fits it",
             });
-            intent::resolve(options, baseline.size, baseline.margin)
+
+            let (margins, not_applied) = page_class_margins(
+                options,
+                crate::contracts::AuthorPage::default(),
+                furniture,
+                baseline,
+                modern,
+            );
+            note_margins_not_applied(not_applied, warnings);
+            intent::resolve_frames(options, baseline.size, margins)
         }
         Err(error) => Err(error),
     }
+}
+
+fn note_margins_not_applied(not_applied: Vec<String>, warnings: &mut Vec<Warning>) {
+    if !not_applied.is_empty() {
+        warnings.push(Warning::PageContextMarginNotApplied {
+            count: not_applied.len(),
+            examples: not_applied,
+        });
+    }
+}
+
+fn page_class_margins(
+    options: &RenderOptions,
+    author_page: crate::contracts::AuthorPage,
+    furniture: &crate::contracts::PageFurniture,
+    selected: crate::contracts::PageGeometry,
+    modern: bool,
+) -> (crate::contracts::ClassMargins, Vec<String>) {
+    use crate::contracts::{Edges, PageClass, PageEdge};
+
+    const CLASSES: [PageClass; 3] = [PageClass::First, PageClass::Left, PageClass::Right];
+
+    const EDGES: [(PageEdge, &str); 4] = [
+        (PageEdge::Top, "top"),
+        (PageEdge::Bottom, "bottom"),
+        (PageEdge::Left, "left"),
+        (PageEdge::Right, "right"),
+    ];
+    let base = selected.margin;
+    let mut margins = crate::contracts::ClassMargins::uniform(base);
+    let mut not_applied = Vec::new();
+    if !modern {
+        for class in CLASSES {
+            for (edge, name) in EDGES {
+                if furniture.context_declares(class, edge) {
+                    not_applied.push(format!(
+                        "{name} margin of {} (--quirks keeps caller page geometry)",
+                        class.label()
+                    ));
+                }
+            }
+        }
+        return (margins, not_applied);
+    }
+
+    let resolved: Vec<(PageClass, Edges)> = CLASSES
+        .into_iter()
+        .map(|class| {
+            let (geometry, _) =
+                options.authored_page_geometry(furniture.class_geometry(class, author_page));
+            (class, geometry.margin)
+        })
+        .collect();
+    let base_total = crate::contracts::horizontal_total(base);
+    let horizontal_agree = resolved.iter().all(|(_, edges)| {
+        crate::contracts::matches_total(crate::contracts::horizontal_total(*edges), base_total)
+    });
+    for (class, resolved_edges) in resolved {
+        let label = class.label();
+        let class_total = crate::contracts::horizontal_total(resolved_edges);
+
+        let (left, right) = if horizontal_agree {
+            (resolved_edges.left, resolved_edges.right)
+        } else {
+            (base.left, base.right)
+        };
+        let applied = Edges {
+            top: resolved_edges.top,
+            right,
+            bottom: resolved_edges.bottom,
+            left,
+        };
+
+        let mut vertical_checked: Vec<&str> = Vec::new();
+        for (edge, name) in EDGES {
+            if !furniture.context_declares(class, edge) {
+                continue;
+            }
+            if options.caller_sets_margin(edge) {
+                not_applied.push(format!(
+                    "{name} margin of {label} (the caller's value is used)"
+                ));
+                continue;
+            }
+
+            if matches!(edge, PageEdge::Left | PageEdge::Right) && !horizontal_agree {
+                not_applied.push(format!(
+                    "{name} margin of {label} (its left and right total {class_total:.2}pt, the base page's {base_total:.2}pt: left and right must total the same on every page)"
+                ));
+                continue;
+            }
+            if matches!(edge, PageEdge::Top | PageEdge::Bottom) {
+                vertical_checked.push(name);
+            }
+        }
+
+        let class_margin = if crate::contracts::UsableHeight::new(selected.size, applied).is_ok() {
+            applied
+        } else {
+            for name in vertical_checked {
+                not_applied.push(format!(
+                    "{name} margin of {label} (no content band would remain)"
+                ));
+            }
+            Edges {
+                top: base.top,
+                bottom: base.bottom,
+                ..applied
+            }
+        };
+        match class {
+            PageClass::First => margins.first = class_margin,
+            PageClass::Left => margins.left = class_margin,
+            PageClass::Right => margins.right = class_margin,
+        }
+    }
+    (margins, not_applied)
 }
 
 #[must_use]
@@ -249,6 +386,8 @@ impl crate::contracts::BodyPreparation for BodyCompiler<'_> {
         let options = self.options;
 
         let font_faces = std::mem::take(&mut styled.font_faces);
+
+        let fragment_sources = std::mem::take(&mut styled.fragments);
         let (font_allowance, mut image_allowance) = match resources {
             crate::contracts::BodyResources::Isolated => (None, None),
             crate::contracts::BodyResources::Shared { fonts, images } => {
@@ -262,7 +401,7 @@ impl crate::contracts::BodyPreparation for BodyCompiler<'_> {
         let (css_furniture, author_page, mut box_tree) =
             build_boxes(styled, &assets.fonts, warnings)?;
 
-        let intent = resolve_page_intent(options, author_page, warnings)?;
+        let intent = resolve_page_intent(options, author_page, &css_furniture, warnings)?;
 
         let world = crate::contracts::World {
             host,
@@ -270,7 +409,8 @@ impl crate::contracts::BodyPreparation for BodyCompiler<'_> {
             images: options.images,
 
             container: intent.usable_width.extent(),
-            usable: intent.usable_height.get(),
+
+            usable: intent.frames.tallest().get(),
         };
         acquire_images(&mut box_tree, &world, &mut assets, warnings);
         if let Some(images) = image_allowance {
@@ -280,15 +420,13 @@ impl crate::contracts::BodyPreparation for BodyCompiler<'_> {
         let fragments = layout::flow(
             box_tree,
             intent.usable_width,
-            crate::contracts::UsableWidth::span(
-                intent.layout_margin.left.get() * (1.0 - 1.0 / intent.output.get()),
-                intent.physical_page.width().get() / intent.output.get(),
-            )?,
+            paper_in_layout(&intent)?,
             intent.usable_height,
         )?;
-        warn_about_the_inline_axis(&fragments, &intent, warnings);
+        warn_about_the_inline_axis(&fragments, warnings);
         Ok(crate::contracts::PreparedLayout {
             fragments,
+            fragment_sources,
             intent,
             furniture: css_furniture,
             assets,
@@ -296,7 +434,6 @@ impl crate::contracts::BodyPreparation for BodyCompiler<'_> {
     }
 }
 
-#[must_use]
 fn finish(
     display_list: crate::contracts::DisplayList,
 
@@ -305,17 +442,17 @@ fn finish(
     mut warnings: Vec<Warning>,
     link_refusals: LinkRefusals,
     output_policy: OutputPolicy,
-) -> RenderOutcome {
-    let written: pdf::Written = pdf::write(display_list, title, assets, output_policy);
+) -> Result<RenderOutcome, Error> {
+    let written: pdf::Written = pdf::write(display_list, title, assets, output_policy)?;
     warnings.extend(written.warnings);
     warnings.extend(assets.fonts.shaping_warnings());
     if let Some(warning) = link_refusals.into_warning() {
         warnings.push(warning);
     }
-    RenderOutcome {
+    Ok(RenderOutcome {
         pdf: written.pdf,
         warnings,
-    }
+    })
 }
 
 fn image_base(base: &crate::contracts::DocumentBase) -> Option<std::path::PathBuf> {
@@ -339,7 +476,15 @@ fn cascade_body(
         linked_texts.slots,
         options.colours,
         medium,
-        LinkPolicy::External,
+        cascade::CascadePolicy {
+            links: LinkPolicy::External,
+            svg: crate::intent::svg_drawing(options),
+            column_gaps: crate::intent::percent_column_gaps(options),
+            box_widths: crate::intent::box_width_rules(options),
+            presentational_hints: crate::intent::presentational_hint_rules(options),
+            modern_sheet: crate::intent::modern_sheet_rules(options),
+            table_height: crate::intent::table_height_rules(options),
+        },
         None,
         sheets,
     )?;
@@ -353,7 +498,7 @@ fn build_boxes(
     warnings: &mut Vec<Warning>,
 ) -> Result<
     (
-        crate::contracts::Furniture,
+        crate::contracts::PageFurniture,
         crate::contracts::AuthorPage,
         crate::contracts::BoxTree,
     ),
@@ -413,15 +558,41 @@ fn report_skipped_images(
     skipped: &[crate::contracts::Skipped],
     warnings: &mut Vec<crate::contracts::Warning>,
 ) {
+    report_causes(
+        skipped,
+        "images are off; the alt text was drawn instead",
+        |count, cause| crate::contracts::Warning::ImageSkipped { count, cause },
+        warnings,
+    );
+}
+
+fn report_skipped_markers(
+    skipped: &[crate::contracts::Skipped],
+    warnings: &mut Vec<crate::contracts::Warning>,
+) {
+    report_causes(
+        skipped,
+        "images are off; the list marker type stood in for the picture",
+        |count, cause| crate::contracts::Warning::MarkerImageNotDrawn { count, cause },
+        warnings,
+    );
+}
+
+fn report_causes(
+    skipped: &[crate::contracts::Skipped],
+    disabled: &'static str,
+    warn: fn(usize, &'static str) -> crate::contracts::Warning,
+    warnings: &mut Vec<crate::contracts::Warning>,
+) {
     use crate::contracts::Skipped;
     let count = |wanted: Skipped| skipped.iter().filter(|cause| **cause == wanted).count();
 
     let denied = count(Skipped::Denied);
     if denied > 0 {
-        warnings.push(crate::contracts::Warning::ImageSkipped {
-            count: denied,
-            cause: "local file access is off; pass --enable-local-file-access to allow it",
-        });
+        warnings.push(warn(
+            denied,
+            "local file access is off; pass --enable-local-file-access to allow it",
+        ));
     }
     for (cause, text) in [
         (
@@ -430,10 +601,7 @@ fn report_skipped_images(
              against; it was read from standard input, so use a file input \
              or an inline data: source",
         ),
-        (
-            Skipped::Disabled,
-            "images are off; the alt text was drawn instead",
-        ),
+        (Skipped::Disabled, disabled),
         (
             Skipped::EscapesDirectory,
             "it refers outside the document's directory",
@@ -455,10 +623,7 @@ fn report_skipped_images(
     ] {
         let seen = count(cause);
         if seen > 0 {
-            warnings.push(crate::contracts::Warning::ImageSkipped {
-                count: seen,
-                cause: text,
-            });
+            warnings.push(warn(seen, text));
         }
     }
 
@@ -472,7 +637,7 @@ fn report_skipped_images(
         }
     }
     for (what, count) in named {
-        warnings.push(crate::contracts::Warning::ImageSkipped { count, cause: what });
+        warnings.push(warn(count, what));
     }
 }
 
@@ -487,23 +652,67 @@ fn document_facts(options: &RenderOptions) -> crate::contracts::DocumentFacts {
     }
 }
 
+const ALL_CLASSES: [crate::contracts::PageClass; 3] = [
+    crate::contracts::PageClass::First,
+    crate::contracts::PageClass::Left,
+    crate::contracts::PageClass::Right,
+];
+
+fn paper_in_layout(
+    intent: &crate::contracts::RenderingIntent,
+) -> Result<crate::contracts::UsableWidth, crate::contracts::Error> {
+    shared_paper(intent, &ALL_CLASSES)
+}
+
+fn shared_paper(
+    intent: &crate::contracts::RenderingIntent,
+    classes: &[crate::contracts::PageClass],
+) -> Result<crate::contracts::UsableWidth, crate::contracts::Error> {
+    if classes.is_empty() {
+        return Err(crate::contracts::Error::InvalidPageSpan);
+    }
+    let lefts = classes
+        .iter()
+        .map(|class| intent.frames.of_class(*class).margin().left.get());
+    let least = lefts.clone().fold(f32::INFINITY, f32::min);
+    let most = lefts.fold(f32::NEG_INFINITY, f32::max);
+    let scale = intent.output.get();
+    crate::contracts::UsableWidth::span(
+        intent.layout_margin.left.get() - least / scale,
+        (intent.physical_page.width().get() - (most - least)) / scale,
+    )
+}
+
+fn classes_in_use(pages: &crate::contracts::Pages) -> Vec<crate::contracts::PageClass> {
+    ALL_CLASSES
+        .into_iter()
+        .filter(|class| {
+            (0..pages.pages.len())
+                .any(|index| crate::contracts::PageClass::of_index(index) == *class)
+        })
+        .collect()
+}
+
 fn warn_if_boxes_left_the_sheet(
-    fragments: &crate::contracts::FragmentTree,
+    escaped: &crate::layout::Escapes,
+    overrun: &crate::layout::LineOverruns,
+    paper: crate::contracts::UsableWidth,
     intent: &crate::contracts::RenderingIntent,
     warnings: &mut Vec<crate::contracts::Warning>,
 ) {
-    if fragments.overrun.0 > 0 {
+    if let Some(lines) = overrun.judged(paper) {
         warnings.push(crate::contracts::Warning::TextReachesPastTheSheet {
-            count: fragments.overrun.0,
+            count: lines.count,
 
-            worst: fragments.overrun.1 * intent.output.get(),
+            worst: lines.worst * intent.output.get(),
         });
     }
-    let Some(worst) = fragments.escaped.worst() else {
+    let Some(judged) = escaped.judged(paper) else {
         return;
     };
+    let worst = judged.worst;
     warnings.push(crate::contracts::Warning::BoxOutsideTheSheet {
-        count: fragments.escaped.count(),
+        count: judged.count,
 
         worst: worst.distance * intent.output.get(),
         edge: worst.edge,
@@ -537,10 +746,8 @@ fn warn_if_images_were_fitted(
 
 fn warn_about_the_inline_axis(
     fragments: &crate::contracts::FragmentTree,
-    intent: &crate::contracts::RenderingIntent,
     warnings: &mut Vec<crate::contracts::Warning>,
 ) {
-    warn_if_boxes_left_the_sheet(fragments, intent, warnings);
     warn_if_images_were_fitted(fragments, warnings);
 }
 
@@ -553,10 +760,28 @@ fn acquire_images(
     let mut skipped = Vec::new();
     crate::contracts::resolve_tree(&mut box_tree.root, world, assets, &mut skipped);
     report_skipped_images(&skipped, warnings);
+    let mut markers_skipped = Vec::new();
+    crate::contracts::resolve_markers(&mut box_tree.root, world, assets, &mut markers_skipped);
+    report_skipped_markers(&markers_skipped, warnings);
 
     if assets.profiles_ignored() > 0 {
         warnings.push(crate::contracts::Warning::ImageColourProfileIgnored {
             count: assets.profiles_ignored(),
+        });
+    }
+    if assets.animations_stilled() > 0 {
+        warnings.push(crate::contracts::Warning::ImageAnimationStilled {
+            count: assets.animations_stilled(),
+        });
+    }
+    if assets.orientations_unread() > 0 {
+        warnings.push(crate::contracts::Warning::ImageOrientationUnread {
+            count: assets.orientations_unread(),
+        });
+    }
+    if assets.cmyk_converted() > 0 {
+        warnings.push(crate::contracts::Warning::ImageCmykConverted {
+            count: assets.cmyk_converted(),
         });
     }
 }

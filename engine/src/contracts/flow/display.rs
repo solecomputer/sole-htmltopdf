@@ -26,6 +26,14 @@ pub enum DisplayItem {
         height: Length,
     },
 
+    Vector {
+        graphic: std::sync::Arc<crate::contracts::VectorGraphic>,
+        x: Length,
+        y: Length,
+        width: Length,
+        height: Length,
+    },
+
     Rect {
         x: Length,
         y: Length,
@@ -33,6 +41,31 @@ pub enum DisplayItem {
         height: Length,
         colour: Rgb,
     },
+
+    Ring {
+        x: Length,
+        y: Length,
+        diameter: Length,
+        stroke: Length,
+        colour: Rgb,
+    },
+
+    Wave {
+        ribbon: WaveRibbon,
+        colour: Rgb,
+        clip: Option<PdfBand>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct WaveRibbon {
+    pub x: Length,
+    pub width: Length,
+    pub centre: Length,
+    pub amplitude: Length,
+    pub wavelength: Length,
+    pub thickness: Length,
 }
 
 #[derive(Debug, PartialEq)]
@@ -43,8 +76,23 @@ pub struct DisplayPage {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PdfLinkTarget {
+    External(std::sync::Arc<str>),
+
+    Destination(PdfDestination),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PdfDestination {
+    pub(crate) page: usize,
+    pub(crate) left: Length,
+
+    pub(crate) top: Length,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PdfLink {
-    pub(crate) target: crate::contracts::LinkTarget,
+    pub(crate) target: PdfLinkTarget,
     pub(crate) x: Length,
     pub(crate) y: Length,
     pub(crate) width: Length,
@@ -56,6 +104,8 @@ pub(crate) struct PdfLink {
 pub struct DisplayList {
     pub pages: Vec<DisplayPage>,
     pub page_size: PageSize,
+
+    pub(crate) bookmarks: Vec<crate::bookmarks::BookmarkItem<PdfDestination>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

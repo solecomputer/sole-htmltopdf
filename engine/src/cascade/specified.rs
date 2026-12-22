@@ -1,10 +1,27 @@
 use super::{ComputedStyle, FlexContainerUpdate, FlexItemUpdate, FontSize, Property, Sampled, css};
 
+fn apply_column_gap(
+    declared: css::DeclaredGap,
+    style: &mut ComputedStyle,
+    out_of_range: &mut Sampled,
+    name: &str,
+) {
+    let validated = match declared {
+        css::DeclaredGap::Normal => Some(crate::contracts::ColumnGap::normal()),
+        css::DeclaredGap::Length(spacing) => crate::contracts::ColumnGap::try_length(spacing),
+        css::DeclaredGap::Percent(fraction) => crate::contracts::ColumnGap::try_fraction(fraction),
+    };
+    match validated {
+        Some(gap) => style.column_gap = gap,
+        None => out_of_range.record(name),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SpecifiedDisplay {
     Hidden,
     Visible,
-    UnsupportedListItem,
+    ListItem,
 }
 
 impl SpecifiedDisplay {
@@ -12,15 +29,19 @@ impl SpecifiedDisplay {
     pub(super) fn is_hidden(self) -> bool {
         match self {
             Self::Hidden => true,
-            Self::Visible | Self::UnsupportedListItem => false,
+            Self::Visible | Self::ListItem => false,
         }
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per property, each a single assignment; the match covers every Property variant in one place"
+)]
 pub(super) fn apply(
     property: Property,
     style: &mut ComputedStyle,
-    parent_font_size: FontSize,
+    parent: &ComputedStyle,
     borders: &mut SpecifiedEdges,
     paint: &mut SpecifiedPaint,
     display_state: &mut SpecifiedDisplay,
@@ -29,7 +50,7 @@ pub(super) fn apply(
     match property {
         Property::FontSize(spacing) => {
             match spacing
-                .resolve(parent_font_size)
+                .resolve(parent.font_size)
                 .and_then(|length| FontSize::try_new(length.get()))
             {
                 Ok(resolved) => style.font_size = resolved,
@@ -41,24 +62,71 @@ pub(super) fn apply(
         Property::Color(specified) => paint.foreground = Some(specified),
 
         Property::Background(value) => paint.background = Some(value),
-        Property::Margin(edges) => style.margin = edges,
+        Property::Margin(edges) => style.set_margin_edges(edges),
         Property::Padding(edges) => style.padding = edges,
+        Property::MarginSide(edge, value) => style.set_margin_side(edge, value),
+        Property::PaddingSide(edge, value) => style.padding.set(edge, value),
         Property::LineHeight(spacing) => style.line_height = spacing,
+        Property::ColumnCount(count) => style.column_count = count,
+        Property::ColumnWidth(width) => style.column_width = width,
+        Property::Columns(count, width) => {
+            style.column_count = count;
+            style.column_width = width;
+        }
         Property::Width(width) => style.width = width,
+        Property::Height(height) => style.height = height,
         Property::BoxSizing(value) => style.box_sizing = value,
+        Property::BreakBefore(value) => style.page_breaks.before = value,
+        Property::BreakAfter(value) => style.page_breaks.after = value,
+        Property::BreakInside(value) => style.page_breaks.inside = value,
+        Property::Orphans(count) => style.page_breaks.lines.orphans = count,
+        Property::Widows(count) => style.page_breaks.lines.widows = count,
         Property::TextAlign(alignment) => style.text_align = alignment,
         Property::FontFamily { names, fallback } => {
             style.font_families = names;
             style.font_family = fallback;
         }
+        Property::FontFamilyOfParent => {
+            style.font_families = parent.font_families.clone();
+            style.font_family = parent.font_family;
+        }
         Property::FontWeight(weight) => style.font_weight = weight,
         Property::FontStyle(font_style) => style.font_style = font_style,
         Property::Border(update) => borders.absorb(&update),
-
-        Property::BorderCollapseSeparate => {}
+        Property::BorderCollapse(model) => style.table.borders = model,
+        Property::BorderSpacing(across, down) => {
+            style.table.spacing_across = across;
+            style.table.spacing_down = down;
+        }
         Property::DisplayNone => *display_state = SpecifiedDisplay::Hidden,
+        Property::ListStyle(marker) => style.list.marker = marker,
+        Property::ListStyleShorthand(marker, position, image) => {
+            set_shorthand(style, marker, position, image);
+        }
+        Property::ListStylePosition(position) => style.list.position = position,
+        Property::ListStyleImage(image) => style.list.image = image,
+        Property::WhiteSpace(value) => style.white_space = value,
+        Property::MaxWidth(width) => style.max_width = width,
+        Property::MinWidth(width) => style.min_width = width,
+        Property::TextLines(lines) => paint.lines = lines,
+
+        Property::TextDecoration(value) => {
+            paint.lines = value.lines;
+            paint.decoration_colour = value.colour;
+            paint.decoration_thickness = value.thickness;
+            paint.decoration_style = value.style;
+        }
+        Property::TextDecorationColour(colour) => paint.decoration_colour = Some(colour),
+        Property::TextDecorationThickness(thickness) => {
+            paint.decoration_thickness = Some(thickness);
+        }
+        Property::TextDecorationStyle(style) => paint.decoration_style = style,
+        Property::VerticalAlign(align) => {
+            paint.vertical_align = align;
+            paint.declared_align = Some(align);
+        }
         Property::DisplayListItem => {
-            *display_state = SpecifiedDisplay::UnsupportedListItem;
+            *display_state = SpecifiedDisplay::ListItem;
             style.display = crate::contracts::Display::Block;
         }
 
@@ -72,10 +140,12 @@ pub(super) fn apply(
             FlexContainerUpdate::Justify(value) => style.flex_container.justify = value,
             FlexContainerUpdate::AlignItems(value) => style.flex_container.align_items = value,
             FlexContainerUpdate::RowGap(value) => style.flex_container.row_gap = value,
-            FlexContainerUpdate::ColumnGap(value) => style.flex_container.column_gap = value,
-            FlexContainerUpdate::Gap(row, column) => {
+            FlexContainerUpdate::ColumnGap(declared) => {
+                apply_column_gap(declared, style, out_of_range, "column-gap");
+            }
+            FlexContainerUpdate::Gap(row, declared) => {
                 style.flex_container.row_gap = row;
-                style.flex_container.column_gap = column;
+                apply_column_gap(declared, style, out_of_range, "gap");
             }
         },
         Property::FlexItem(update) => match update {
@@ -94,6 +164,17 @@ pub(super) fn apply(
             }
         },
     }
+}
+
+fn set_shorthand(
+    style: &mut crate::contracts::ComputedStyle,
+    marker: crate::contracts::ListStyleType,
+    position: crate::contracts::ListPosition,
+    image: crate::contracts::ListImage,
+) {
+    style.list.marker = marker;
+    style.list.position = position;
+    style.list.image = image;
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -148,12 +229,22 @@ impl Specified {
 pub(super) struct SpecifiedPaint {
     pub(super) foreground: Option<css::SpecifiedColour>,
     pub(super) background: Option<css::BackgroundValue>,
+    pub(super) lines: crate::contracts::DecorationLines,
+
+    pub(super) decoration_colour: Option<css::SpecifiedColour>,
+    pub(super) decoration_thickness: Option<css::DecorationThickness>,
+    pub(super) decoration_style: crate::contracts::DecorationStyle,
+    pub(super) vertical_align: crate::contracts::VerticalAlign,
+
+    pub(super) declared_align: Option<crate::contracts::VerticalAlign>,
 }
 
 pub(super) struct Paint {
     pub(super) colour: crate::contracts::Rgb,
     pub(super) surface: crate::contracts::Surface,
     pub(super) paints: bool,
+
+    pub(super) highlight: Option<crate::contracts::Rgb>,
 
     pub(super) refusal: Option<String>,
 }
@@ -173,6 +264,7 @@ impl SpecifiedPaint {
                 surface: crate::contracts::Surface::Canvas,
 
                 paints: inherited_paints || self.background.is_some(),
+                highlight: None,
                 refusal: None,
             };
         }
@@ -181,33 +273,39 @@ impl SpecifiedPaint {
             specified.resolve(inherited_colour)
         });
 
-        let shared_host = match display {
-            crate::contracts::Display::Block
-            | crate::contracts::Display::Flex
-            | crate::contracts::Display::InlineFlex
-            | crate::contracts::Display::Table
-            | crate::contracts::Display::RowGroup
-            | crate::contracts::Display::Row => None,
-            crate::contracts::Display::Inline => Some("an inline box"),
-            crate::contracts::Display::Cell => Some("a table cell"),
-        };
-
         let refusal = match &self.background {
-            None | Some(css::BackgroundValue::Transparent) => None,
-            Some(css::BackgroundValue::Unhonourable(what)) => Some(what.clone()),
-            Some(css::BackgroundValue::Colour(_)) => {
-                shared_host.map(|host| format!("background-color on {host}"))
+            None | Some(css::BackgroundValue::Transparent | css::BackgroundValue::Colour(_)) => {
+                None
             }
+
+            Some(css::BackgroundValue::Unhonourable(what)) => Some(what.clone()),
         };
         match refusal {
             Some(what) => Paint {
                 colour: inherited_colour,
                 surface: inherited,
                 paints: inherited_paints,
+                highlight: None,
                 refusal: Some(what),
+            },
+            None if display == crate::contracts::Display::Inline => Paint {
+                colour: foreground,
+                surface: inherited,
+                paints: inherited_paints,
+                highlight: match self.background {
+                    Some(css::BackgroundValue::Colour(specified)) => {
+                        Some(specified.resolve(foreground))
+                    }
+                    None
+                    | Some(
+                        css::BackgroundValue::Transparent | css::BackgroundValue::Unhonourable(_),
+                    ) => None,
+                },
+                refusal: None,
             },
             None => Paint {
                 colour: foreground,
+                highlight: None,
                 surface: match self.background {
                     None
                     | Some(

@@ -165,6 +165,24 @@ enum Task {
 }
 
 #[must_use]
+pub(crate) fn expands_within(bytes: &[u8], capacity: u64) -> bool {
+    let Ok(font) = read_fonts::FontRef::new(bytes) else {
+        return false;
+    };
+    let (Ok(glyf), Ok(loca), Ok(maxp)) = (font.glyf(), font.loca(None), font.maxp()) else {
+        return false;
+    };
+    let data = glyf.offset_data().as_bytes();
+    let raw = |id: u16| {
+        let index = usize::from(id);
+        let start = usize::try_from(loca.get_raw(index)?).ok()?;
+        let end = usize::try_from(loca.get_raw(index.checked_add(1)?)?).ok()?;
+        data.get(start..end)
+    };
+    decoded(0..maxp.num_glyphs(), raw, capacity).is_some()
+}
+
+#[must_use]
 pub(crate) fn selection_bounds(
     bytes: &[u8],
     glyphs: &[PositionedGlyph],

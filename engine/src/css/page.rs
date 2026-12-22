@@ -99,6 +99,93 @@ pub(crate) fn parse_page_block(block: &str) -> PageRules {
     out
 }
 
+fn named_size(first: &str, second: Option<&str>) -> Option<AuthorSize> {
+    if second.is_none() && first.eq_ignore_ascii_case("auto") {
+        return Some(AuthorSize::Auto);
+    }
+    let mut paper = None;
+    let mut landscape = None;
+    for word in std::iter::once(first).chain(second) {
+        match word.to_ascii_lowercase().as_str() {
+            "portrait" if landscape.is_none() => landscape = Some(false),
+            "landscape" if landscape.is_none() => landscape = Some(true),
+            name if paper.is_none() => paper = Some(paper_named(name)?),
+            _ => return None,
+        }
+    }
+    let paper = paper.unwrap_or_else(PageSize::a4);
+    Some(AuthorSize::Page(if landscape == Some(true) {
+        paper.landscape()
+    } else {
+        paper
+    }))
+}
+
+struct LengthForm {
+    landscape: Option<bool>,
+    first: crate::contracts::Spacing,
+    second: Option<crate::contracts::Spacing>,
+}
+
+fn parse_length_form<'i>(
+    parser: &mut cssparser::Parser<'i, '_>,
+) -> Result<LengthForm, cssparser::ParseError<'i, ()>> {
+    let leading = parser.try_parse(orientation_word).ok();
+    let first = parser
+        .try_parse(parse_length_value)
+        .map_err(|_| parser.new_custom_error::<(), ()>(()))?;
+
+    let second = parser.try_parse(parse_length_value).ok();
+    let trailing = parser.try_parse(orientation_word).ok();
+    let landscape = match (leading, trailing) {
+        (Some(_), Some(_)) => return Err(parser.new_custom_error::<(), ()>(())),
+        (Some(word), None) | (None, Some(word)) => Some(word),
+        (None, None) => None,
+    };
+    Ok(LengthForm {
+        landscape,
+        first,
+        second,
+    })
+}
+
+fn orientation_word<'i>(
+    parser: &mut cssparser::Parser<'i, '_>,
+) -> Result<bool, cssparser::ParseError<'i, ()>> {
+    let word = parser.expect_ident_cloned()?;
+    match word.to_ascii_lowercase().as_str() {
+        "landscape" => Ok(true),
+        "portrait" => Ok(false),
+        _ => Err(parser.new_custom_error::<(), ()>(())),
+    }
+}
+
+fn oriented(first: f32, second: f32, landscape: Option<bool>) -> (f32, f32) {
+    let (long, short) = if first >= second {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    match landscape {
+        None => (first, second),
+        Some(true) => (long, short),
+        Some(false) => (short, long),
+    }
+}
+
+fn paper_named(name: &str) -> Option<PageSize> {
+    let millimetres = |width, height| PageSize::from_millimetres(width, height).ok();
+    match name {
+        "a3" | "a4" | "a5" | "letter" | "legal" => PageSize::by_name(name).ok(),
+        "ledger" => PageSize::by_name("tabloid").ok(),
+        "b4" => millimetres(250.0, 353.0),
+        "b5" => millimetres(176.0, 250.0),
+        "jis-b4" => millimetres(257.0, 364.0),
+        "jis-b5" => millimetres(182.0, 257.0),
+        _ => None,
+    }
+}
+
 struct PageCollector<'a> {
     out: &'a mut PageRules,
 }
@@ -135,86 +222,49 @@ impl PageCollector<'_> {
         &mut self,
         parser: &mut cssparser::Parser<'i, '_>,
     ) -> Result<(), cssparser::ParseError<'i, ()>> {
-        if let Ok(name) = parser.try_parse(cssparser::Parser::expect_ident_cloned) {
-            let lowered = name.to_ascii_lowercase();
-            let value = match lowered.as_str() {
-                "auto" => Some(AuthorSize::Auto),
-                "a4" => PageSize::by_name("A4").ok().map(AuthorSize::Page),
-                "letter" => PageSize::by_name("Letter").ok().map(AuthorSize::Page),
-                _ => None,
-            };
-            let Some(value) = value else {
-                self.out.unsupported.record(&format!("@page size: {name}"));
-                drain(parser);
-                return Ok(());
-            };
-            if !parser.is_exhausted()
-                && parser
-                    .try_parse(|input| {
-                        let orientation = input.expect_ident_cloned()?;
-                        if orientation.eq_ignore_ascii_case("portrait")
-                            || orientation.eq_ignore_ascii_case("landscape")
-                        {
-                            Ok(())
-                        } else {
-                            Err(input.new_custom_error::<(), ()>(()))
-                        }
-                    })
-                    .is_ok()
-            {
-                let _ = finish_declaration(parser)?;
+        if let Ok(form) = parser.try_parse(parse_length_form) {
+            let important = finish_declaration(parser)?;
+            return self
+                .set_length_size(&form, important)
+                .map_err(|()| parser.new_custom_error::<(), ()>(()));
+        }
+
+        if let Ok(first) = parser.try_parse(cssparser::Parser::expect_ident_cloned) {
+            let second = parser
+                .try_parse(cssparser::Parser::expect_ident_cloned)
+                .ok();
+            let important = finish_declaration(parser)?;
+            if let Some(value) = named_size(&first, second.as_deref()) {
+                self.out.author.set_size(value, important);
+            } else {
+                let rest = second.map_or_else(String::new, |word| format!(" {word}"));
                 self.out
                     .unsupported
-                    .record("@page size: orientation keyword");
-                return Ok(());
+                    .record(&format!("@page size: {first}{rest}"));
             }
-            let important = finish_declaration(parser)?;
-            self.out.author.set_size(value, important);
             return Ok(());
         }
 
-        let first = parser
-            .try_parse(parse_length_value)
-            .map_err(|_| parser.new_custom_error::<(), ()>(()))?;
-        let Ok(second) = parser.try_parse(parse_length_value) else {
-            let _ = finish_declaration(parser)?;
-            self.out.unsupported.record("@page size: one length");
-            return Ok(());
-        };
-        if parser
-            .try_parse(|input| {
-                let orientation = input.expect_ident_cloned()?;
-                if orientation.eq_ignore_ascii_case("portrait")
-                    || orientation.eq_ignore_ascii_case("landscape")
-                {
-                    Ok(())
-                } else {
-                    Err(input.new_custom_error::<(), ()>(()))
-                }
-            })
-            .is_ok()
-        {
-            let _ = finish_declaration(parser)?;
-            self.out
-                .unsupported
-                .record("@page size: orientation keyword");
-            return Ok(());
-        }
-        let important = finish_declaration(parser)?;
-        if first.em != 0.0
-            || second.em != 0.0
-            || first.points <= 0.0
-            || second.points <= 0.0
-            || first.points > second.points
-        {
+        Err(parser.new_custom_error::<(), ()>(()))
+    }
+
+    fn set_length_size(&mut self, form: &LengthForm, important: bool) -> Result<(), ()> {
+        let first = &form.first;
+        let second = form.second.as_ref().unwrap_or(first);
+        if first.em != 0.0 || second.em != 0.0 || first.points <= 0.0 || second.points <= 0.0 {
             self.out
                 .unsupported
                 .record("@page size: unsupported dimensions");
             return Ok(());
         }
-        let size = PageSize::try_new(first.points, second.points)
-            .map_err(|_| parser.new_custom_error::<(), ()>(()))?;
+        let (width, height) = oriented(first.points, second.points, form.landscape);
+        let size = PageSize::try_new(width, height).map_err(|_| ())?;
         self.out.author.set_size(AuthorSize::Page(size), important);
+        if form.landscape.is_some() {
+            self.out.translated.record(
+                "@page size: a length pair with an orientation word; the word decides the orientation",
+            );
+        }
         Ok(())
     }
 

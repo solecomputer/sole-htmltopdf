@@ -3,7 +3,7 @@ resolver = "3"
 members = ["engine", "cli"]
 
 [workspace.package]
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT OR Apache-2.0"
@@ -14,18 +14,21 @@ authors = ["Sole Computer"]
 [workspace.dependencies]
 cssparser = "0.35"
 html5ever = "0.31"
+gif = { version = "0.14.2", default-features = false, features = ["std", "raii_no_panic"] }
 harfrust = { version = "0.13.3", default-features = false, features = ["std"] }
-miniz_oxide = { version = "0.8", default-features = false }
+image-webp = "0.2.5"
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 pdf-writer = "0.15"
 precomputed-hash = "0.1"
 read-fonts = { version = "=0.43.3", default-features = false, features = ["std"] }
 selectors = "0.28"
-subsetter = { version = "0.2.6", default-features = false }
+subsetter = { version = "0.2.6", default-features = false, features = ["variable-fonts"] }
 thiserror = "2"
 url = "2.5.9"
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
 unicode-script = "0.5.8"
 unicode-segmentation = "1.13.3"
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

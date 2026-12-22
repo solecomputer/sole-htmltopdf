@@ -10,4 +10,4 @@ mod geometry;
 mod source;
 
 pub(crate) use contracts::{AssetId, Assets, Skipped, World};
-pub(crate) use core::resolve_tree;
+pub(crate) use core::{resolve_markers, resolve_tree};

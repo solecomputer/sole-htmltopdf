@@ -4,69 +4,147 @@ use crate::contracts::{
 };
 use crate::{boxes, cascade, parse};
 
-pub(crate) fn stamp_furniture(
-    pages: &mut crate::contracts::Pages,
-    furniture: &crate::contracts::Furniture,
-    subdocuments: &crate::contracts::Subdocuments,
-    usable: crate::contracts::UsableHeight,
-    intent: &crate::contracts::RenderingIntent,
-    templating: &crate::compose::Templating<'_>,
-    warnings: &mut Vec<crate::contracts::Warning>,
-) -> Result<(), Error> {
-    if furniture.is_empty() {
-        return Ok(());
+pub(crate) struct PageFurnitures {
+    seat: crate::contracts::Furniture,
+    first: crate::contracts::Furniture,
+    left: crate::contracts::Furniture,
+    right: crate::contracts::Furniture,
+}
+
+impl PageFurnitures {
+    #[must_use]
+    pub(crate) fn new(
+        page: &crate::contracts::PageFurniture,
+        flags: &crate::contracts::Furniture,
+    ) -> Self {
+        let merged = |mut furniture: crate::contracts::Furniture| {
+            crate::css::merge_furniture(&mut furniture, flags.clone());
+            furniture
+        };
+        Self {
+            seat: merged(page.unqualified().clone()),
+            first: merged(page.for_class(crate::contracts::PageClass::First)),
+            left: merged(page.for_class(crate::contracts::PageClass::Left)),
+            right: merged(page.for_class(crate::contracts::PageClass::Right)),
+        }
     }
 
-    let mut furniture = furniture.clone();
+    fn is_empty(&self) -> bool {
+        self.first.is_empty() && self.left.is_empty() && self.right.is_empty()
+    }
+
+    fn seat_band(&self, top: bool) -> Option<&crate::contracts::MarginBand> {
+        if top {
+            self.seat.top.as_ref()
+        } else {
+            self.seat.bottom.as_ref()
+        }
+    }
+
+    fn bands_mut(&mut self, top: bool) -> [&mut Option<crate::contracts::MarginBand>; 3] {
+        if top {
+            [&mut self.first.top, &mut self.left.top, &mut self.right.top]
+        } else {
+            [
+                &mut self.first.bottom,
+                &mut self.left.bottom,
+                &mut self.right.bottom,
+            ]
+        }
+    }
+
+    fn dress(
+        self,
+        intent: &crate::contracts::RenderingIntent,
+        warnings: &mut Vec<Warning>,
+    ) -> Result<crate::compose::PageDressings, Error> {
+        let margin_of = |class: crate::contracts::PageClass| intent.frames.of_class(class).margin();
+        Ok(crate::compose::PageDressings::new(
+            dress_class(
+                self.first,
+                margin_of(crate::contracts::PageClass::First),
+                intent,
+                warnings,
+            )?,
+            dress_class(
+                self.left,
+                margin_of(crate::contracts::PageClass::Left),
+                intent,
+                warnings,
+            )?,
+            dress_class(
+                self.right,
+                margin_of(crate::contracts::PageClass::Right),
+                intent,
+                warnings,
+            )?,
+        ))
+    }
+}
+
+fn dress_class(
+    mut furniture: crate::contracts::Furniture,
+    margin: crate::contracts::Edges,
+    intent: &crate::contracts::RenderingIntent,
+    warnings: &mut Vec<Warning>,
+) -> Result<crate::compose::Dressing, Error> {
     let refuse = |band: &mut Option<crate::contracts::MarginBand>,
                   available: crate::contracts::Length,
                   edge: &'static str,
-                  warnings: &mut Vec<crate::contracts::Warning>| {
+                  warnings: &mut Vec<Warning>| {
         let Some(present) = band.as_ref() else {
             return;
         };
         if available.get() > 0.0 && present.spacing.get() >= available.get() {
-            warnings.push(crate::contracts::Warning::FurnitureRefused {
-                edge,
-                needed: present.spacing.get(),
-                available: available.get(),
-            });
+            crate::compose::push_once(
+                warnings,
+                Warning::FurnitureRefused {
+                    edge,
+                    needed: present.spacing.get(),
+                    available: available.get(),
+                },
+            );
             *band = None;
         }
     };
-    refuse(
-        &mut furniture.top,
-        intent.layout_margin.top,
-        "--header-spacing",
-        warnings,
-    );
+    refuse(&mut furniture.top, margin.top, "--header-spacing", warnings);
     refuse(
         &mut furniture.bottom,
-        intent.layout_margin.bottom,
+        margin.bottom,
         "--footer-spacing",
         warnings,
     );
-    if furniture.is_empty() {
-        return Ok(());
-    }
-
     let spacing = |band: Option<&crate::contracts::MarginBand>| band.map(|band| band.spacing);
     let frame = crate::contracts::PageFrame::derive(
         intent.physical_page,
-        intent.layout_margin,
+        margin,
         spacing(furniture.top.as_ref()),
         spacing(furniture.bottom.as_ref()),
     )?;
+    Ok(crate::compose::Dressing { furniture, frame })
+}
+
+pub(crate) fn stamp_furniture(
+    pages: &mut crate::contracts::Pages,
+    furnitures: PageFurnitures,
+    subdocuments: &crate::contracts::Subdocuments,
+    usable: crate::contracts::UsableHeight,
+    intent: &crate::contracts::RenderingIntent,
+    templating: &crate::compose::Templating<'_>,
+    warnings: &mut Vec<Warning>,
+) -> Result<(), Error> {
+    if furnitures.is_empty() {
+        return Ok(());
+    }
+    let dressings = furnitures.dress(intent, warnings)?;
     crate::compose::stamp(
         pages,
-        &furniture,
+        &dressings,
         subdocuments,
         usable,
-        &frame,
         templating,
         warnings,
     )?;
-
     Ok(())
 }
 
@@ -103,7 +181,7 @@ pub(crate) fn refuse_network_bands(settings: &BandSettings<'_>) -> Result<(), Er
 pub(crate) fn read_band_sources(
     settings: &BandSettings<'_>,
     host: &impl RenderHost,
-    furniture: &mut crate::contracts::Furniture,
+    furnitures: &mut PageFurnitures,
     fonts: &crate::font::FontTable,
     spent: usize,
     warnings: &mut Vec<Warning>,
@@ -112,9 +190,9 @@ pub(crate) fn read_band_sources(
     let mut subdocuments = crate::contracts::Subdocuments::default();
 
     let mut spent = spent;
-    for (source, band, named) in [
-        (settings.header_html, &mut furniture.top, "top"),
-        (settings.footer_html, &mut furniture.bottom, "bottom"),
+    for (source, top, named) in [
+        (settings.header_html, true, "top"),
+        (settings.footer_html, false, "bottom"),
     ] {
         let Some(source) = source else { continue };
 
@@ -160,7 +238,7 @@ pub(crate) fn read_band_sources(
 
         let compiled = compile_band(
             &markup,
-            seed_for(band.as_ref()),
+            seed_for(furnitures.seat_band(top)),
             settings,
             host,
             fonts,
@@ -170,7 +248,7 @@ pub(crate) fn read_band_sources(
         install_band(
             compiled,
             band_warnings,
-            band,
+            furnitures.bands_mut(top),
             named,
             &mut subdocuments,
             warnings,
@@ -196,20 +274,20 @@ impl<H: RenderHost> crate::contracts::BandPreparation for BandCompiler<'_, '_, H
     fn compile(
         &self,
         sources: &crate::contracts::LoadedBands<'_>,
-        furniture: &mut crate::contracts::Furniture,
+        furnitures: &mut PageFurnitures,
         fonts: &crate::font::FontTable,
         work: &mut crate::contracts::BandWork<'_>,
     ) -> crate::contracts::Subdocuments {
         let mut subdocuments = crate::contracts::Subdocuments::default();
-        for (markup, band, named) in [
-            (sources.top.as_deref(), &mut furniture.top, "top"),
-            (sources.bottom.as_deref(), &mut furniture.bottom, "bottom"),
+        for (markup, top, named) in [
+            (sources.top.as_deref(), true, "top"),
+            (sources.bottom.as_deref(), false, "bottom"),
         ] {
             let Some(markup) = markup else { continue };
             let mut band_warnings = Vec::new();
             let compiled = self.compile_one(
                 markup,
-                seed_for(band.as_ref()),
+                seed_for(furnitures.seat_band(top)),
                 fonts,
                 work,
                 &mut band_warnings,
@@ -217,7 +295,7 @@ impl<H: RenderHost> crate::contracts::BandPreparation for BandCompiler<'_, '_, H
             install_band(
                 compiled,
                 band_warnings,
-                band,
+                furnitures.bands_mut(top),
                 named,
                 &mut subdocuments,
                 work.warnings,
@@ -273,7 +351,7 @@ impl<H: RenderHost> BandCompiler<'_, '_, H> {
 fn install_band(
     compiled: Result<(crate::contracts::BoxTree, BandInk), Error>,
     band_warnings: Vec<Warning>,
-    band: &mut Option<crate::contracts::MarginBand>,
+    bands: [&mut Option<crate::contracts::MarginBand>; 3],
     named: &'static str,
     subdocuments: &mut crate::contracts::Subdocuments,
     warnings: &mut Vec<Warning>,
@@ -303,16 +381,31 @@ fn install_band(
     let (compiled, ink) = compiled;
     name_undrawable_ink(named, &ink, warnings);
     let id = subdocuments.add(compiled);
+
+    for band in bands {
+        place_document(band, id, named, warnings);
+    }
+}
+
+fn place_document(
+    band: &mut Option<crate::contracts::MarginBand>,
+    id: crate::contracts::SubdocumentId,
+    named: &'static str,
+    warnings: &mut Vec<Warning>,
+) {
     match band {
         Some(existing) => {
             let Some(centre) = existing.content.get_mut(1) else {
                 return;
             };
             if !centre.is_empty() {
-                warnings.push(crate::contracts::Warning::FurnitureBoxDisplaced {
-                    band: named,
-                    box_name: "centre",
-                });
+                crate::compose::push_once(
+                    warnings,
+                    crate::contracts::Warning::FurnitureBoxDisplaced {
+                        band: named,
+                        box_name: "centre",
+                    },
+                );
             }
             *centre = crate::contracts::BoxContent::Document(id);
         }
@@ -364,9 +457,21 @@ fn finish_band(
         settings.colours,
         medium,
         LinkPolicy::FurnitureUnavailable,
+        crate::contracts::CascadeRules::new(
+            settings.column_gaps,
+            settings.box_widths,
+            settings.presentational_hints,
+            settings.modern_sheet,
+            settings.table_height,
+        ),
         seed,
     )?;
     link_refusals.merge(&band_link_refusals);
+    crate::fragments::count_policy_refusals(
+        &styled.fragments,
+        settings.internal_links,
+        link_refusals,
+    );
     warnings.extend(css_warnings);
     if !styled.font_faces.is_empty() {
         warnings.push(Warning::FurnitureFontFacesIgnored {

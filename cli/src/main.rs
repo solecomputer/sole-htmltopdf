@@ -8,6 +8,7 @@ mod flags;
 mod furniture;
 mod host;
 mod invocation;
+mod scalars;
 
 use std::process::ExitCode;
 

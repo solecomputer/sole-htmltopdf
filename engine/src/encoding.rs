@@ -1,13 +1,3 @@
-pub(crate) struct Encoded {
-    pub(crate) bytes: Vec<u8>,
-
-    pub(crate) unrepresentable: usize,
-
-    pub(crate) first_unrepresentable: Option<char>,
-}
-
-const REPLACEMENT: u8 = b'?';
-
 const HIGH_BLOCK: [char; 32] = [
     '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
     '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{FFFD}', '\u{017D}', '\u{FFFD}',
@@ -59,26 +49,14 @@ impl Encoding {
     }
 }
 
-pub(crate) fn to_winansi(text: &str) -> Encoded {
-    let mut bytes = Vec::with_capacity(text.len());
-    let mut unrepresentable = 0_usize;
-    let mut first_unrepresentable = None;
+#[must_use]
+pub(crate) fn to_winansi(text: &str) -> Vec<u8> {
+    text.chars().filter_map(encode_char).collect()
+}
 
-    for character in text.chars() {
-        if let Some(byte) = encode_char(character) {
-            bytes.push(byte);
-        } else {
-            bytes.push(REPLACEMENT);
-            unrepresentable = unrepresentable.saturating_add(1);
-            first_unrepresentable.get_or_insert(character);
-        }
-    }
-
-    Encoded {
-        bytes,
-        unrepresentable,
-        first_unrepresentable,
-    }
+#[must_use]
+pub(crate) fn is_representable(character: char) -> bool {
+    encode_char(character).is_some()
 }
 
 fn encode_char(character: char) -> Option<u8> {

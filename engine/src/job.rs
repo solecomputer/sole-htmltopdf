@@ -5,9 +5,9 @@ use std::path::Path;
 use crate::contracts::{
     BandPreparation, BandSettings, BandSource, BandWork, BodyPreparation, BodyResources,
     CallerStylesheets, CompletedRanges, DocumentAssets, DocumentBase, DocumentContext,
-    DocumentDisplay, DocumentDisplays, DocumentJob, Error, Furniture, HostError, InputRef,
-    JobAllowances, JobDecisions, JoinedWritten, LoadedBands, OutputPolicy, PreparedDocument,
-    RenderHost, RenderOptions, RenderOutcome, Requester, Warning,
+    DocumentDisplay, DocumentDisplays, DocumentJob, Error, HostError, InputRef, JobAllowances,
+    JobDecisions, JoinedWritten, LoadedBands, OutputPolicy, PreparedDocument, RenderHost,
+    RenderOptions, RenderOutcome, Requester, Warning,
 };
 
 struct JobRunner<'a, H, B> {
@@ -26,7 +26,6 @@ struct LoadedDocument<'a> {
 
 struct CompiledBodies<'a> {
     documents: Vec<PreparedDocument<'a>>,
-    common_furniture: Furniture,
 }
 
 #[must_use]
@@ -77,7 +76,7 @@ impl<H: RenderHost, B: BodyPreparation> DocumentJob for JobRunner<'_, H, B> {
             displays,
             self.options.title.as_deref(),
             OutputPolicy::from_options(self.options),
-        );
+        )?;
         for document in written.documents {
             extend_warnings(&mut warnings, document.occurrence, document.warnings);
         }
@@ -276,7 +275,15 @@ impl<H: RenderHost, B: BodyPreparation> JobRunner<'_, H, B> {
                 linked.slots,
                 self.options.colours,
                 self.decisions.medium,
-                crate::contracts::LinkPolicy::External,
+                crate::cascade::CascadePolicy {
+                    links: crate::contracts::LinkPolicy::External,
+                    svg: crate::intent::svg_drawing(self.options),
+                    column_gaps: crate::intent::percent_column_gaps(self.options),
+                    box_widths: crate::intent::box_width_rules(self.options),
+                    presentational_hints: crate::intent::presentational_hint_rules(self.options),
+                    modern_sheet: crate::intent::modern_sheet_rules(self.options),
+                    table_height: crate::intent::table_height_rules(self.options),
+                },
                 None,
                 &supplied.borrowed(),
             )
@@ -286,10 +293,15 @@ impl<H: RenderHost, B: BodyPreparation> JobRunner<'_, H, B> {
                 warnings.extend(cascaded.supplied_warnings);
             }
             body_warnings.extend(cascaded.warnings);
+
+            let mut styled = cascaded.styled;
+            if let Some(common) = common_furniture.as_ref() {
+                styled.furniture.absorb(common.clone());
+            }
             let prepared = self
                 .body
                 .prepare(
-                    cascaded.styled,
+                    styled,
                     image_base,
                     &scoped,
                     BodyResources::Shared {
@@ -301,9 +313,9 @@ impl<H: RenderHost, B: BodyPreparation> JobRunner<'_, H, B> {
                 .map_err(|error| document_error(input, occurrence, error))?;
             let pages = crate::paginate::paginate_budgeted(
                 prepared.fragments,
+                prepared.furniture.progression(),
                 prepared.intent.layout_page,
-                prepared.intent.layout_margin,
-                prepared.intent.usable_height,
+                prepared.intent.frames,
                 &mut body_warnings,
                 &mut budget.pages,
             )
@@ -317,12 +329,14 @@ impl<H: RenderHost, B: BodyPreparation> JobRunner<'_, H, B> {
                 assets: prepared.assets,
                 warnings: body_warnings,
                 link_refusals: cascaded.link_refusals,
+                fragment_sources: prepared.fragment_sources,
             });
         }
-        Ok(CompiledBodies {
-            documents,
-            common_furniture: common_furniture.ok_or(Error::NoPages)?,
-        })
+
+        if common_furniture.is_none() {
+            return Err(Error::NoPages);
+        }
+        Ok(CompiledBodies { documents })
     }
 
     fn finish_documents(
@@ -343,13 +357,12 @@ impl<H: RenderHost, B: BodyPreparation> JobRunner<'_, H, B> {
                 input: document.input,
             };
 
-            crate::css::merge_furniture(&mut document.furniture, bodies.common_furniture.clone());
-
-            crate::css::merge_furniture(&mut document.furniture, self.options.furniture.clone());
+            let mut furnitures =
+                crate::contracts::PageFurnitures::new(&document.furniture, &self.options.furniture);
             let settings = self.band_settings();
             let subdocuments = crate::contracts::band_preparer(&settings, &scoped).compile(
                 bands,
-                &mut document.furniture,
+                &mut furnitures,
                 &document.assets.fonts,
                 &mut BandWork {
                     nodes: &mut budget.nodes,
@@ -367,7 +380,7 @@ impl<H: RenderHost, B: BodyPreparation> JobRunner<'_, H, B> {
             }
             crate::contracts::stamp_furniture(
                 &mut document.pages,
-                &document.furniture,
+                furnitures,
                 &subdocuments,
                 document.intent.usable_height,
                 &document.intent,
@@ -383,15 +396,30 @@ impl<H: RenderHost, B: BodyPreparation> JobRunner<'_, H, B> {
             document
                 .warnings
                 .extend(document.assets.fonts.shaping_warnings());
+
+            let destinations = crate::fragments::resolve_document(
+                &document.fragment_sources,
+                &document.pages.pages,
+                self.options.internal_links,
+                &mut document.link_refusals,
+            );
             if let Some(warning) = document.link_refusals.into_warning() {
                 document.warnings.push(warning);
             }
             extend_warnings(warnings, document.occurrence, document.warnings);
+            let bookmarks = crate::bookmarks::outline(
+                document.fragment_sources.headings(),
+                &document.pages.pages,
+                self.options.bookmarks,
+                self.options.bookmark_depth,
+            );
             let list = crate::display::build(
                 document.pages,
                 document.intent.physical_page,
-                document.intent.layout_margin,
+                document.intent.layout_margin.left,
                 document.intent.output,
+                &destinations,
+                bookmarks,
             )
             .map_err(|error| document_error(document.input, document.occurrence, error))?;
             packets.push(DocumentDisplay {
@@ -417,6 +445,12 @@ impl<H: RenderHost, B: BodyPreparation> JobRunner<'_, H, B> {
             header_html: self.options.header_html.as_ref(),
             footer_html: self.options.footer_html.as_ref(),
             media: self.decisions.medium.unzoomed(),
+            internal_links: self.options.internal_links,
+            column_gaps: crate::intent::percent_column_gaps(self.options),
+            box_widths: crate::intent::box_width_rules(self.options),
+            presentational_hints: crate::intent::presentational_hint_rules(self.options),
+            modern_sheet: crate::intent::modern_sheet_rules(self.options),
+            table_height: crate::intent::table_height_rules(self.options),
         }
     }
 }

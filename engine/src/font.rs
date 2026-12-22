@@ -1,7 +1,9 @@
 use crate::contracts::ShapingBudget;
 use read_fonts::TableProvider;
-use unicode_script::UnicodeScript;
 use unicode_segmentation::UnicodeSegmentation;
+
+mod standalone;
+pub(crate) use standalone::subset;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FaceRequest {
@@ -214,40 +216,16 @@ impl FontTable {
                 if table.accepted_bytes >= MAX_TOTAL_BYTES {
                     byte_limit = true;
                 }
-                match table.acquire_source(source, request.base.as_deref(), host) {
-                    Ok(bytes) => match validate(bytes) {
-                        Ok(validated) => {
-                            let ValidatedFace {
-                                bytes,
-                                units_per_em,
-                                ascent,
-                                descent,
-                                y_min,
-                                y_max,
-                            } = validated;
-                            table.accepted_bytes = table.accepted_bytes.saturating_add(bytes.len());
-                            table.entries.push(FaceEntry {
-                                id: FontId(table.entries.len()),
-                                family: request.rule.family.clone(),
-                                weight: request.rule.weight,
-                                style: request.rule.style,
-                                bytes: bytes.into(),
-                                units_per_em,
-                                ascent,
-                                descent,
-                                y_min,
-                                y_max,
-                            });
-                            accepted = true;
-                            break;
-                        }
-                        Err(reason) => refused.record(format!(
-                            "{} in {} from {}: {reason}",
-                            request.rule.family,
-                            request.origin,
-                            source_name(source)
-                        )),
-                    },
+                let remaining = MAX_TOTAL_BYTES.saturating_sub(table.accepted_bytes);
+                match table
+                    .acquire_source(source, request.base.as_deref(), host)
+                    .and_then(|bytes| admit(bytes, &request.rule, remaining))
+                {
+                    Ok(validated) => {
+                        table.push(&request.rule, validated);
+                        accepted = true;
+                        break;
+                    }
                     Err(reason) => {
                         byte_limit |= reason.aggregate_limit;
                         refused.record(format!(
@@ -286,6 +264,31 @@ impl FontTable {
         table
     }
 
+    fn push(&mut self, rule: &crate::css::FaceRule, face: ValidatedFace) {
+        let ValidatedFace {
+            bytes,
+            units_per_em,
+            ascent,
+            descent,
+            y_min,
+            y_max,
+        } = face;
+        self.accepted_bytes = self.accepted_bytes.saturating_add(bytes.len());
+        self.entries.push(FaceEntry {
+            id: FontId(self.entries.len()),
+
+            family: rule.family.clone(),
+            weight: rule.weight,
+            style: rule.style,
+            bytes: bytes.into(),
+            units_per_em,
+            ascent,
+            descent,
+            y_min,
+            y_max,
+        });
+    }
+
     #[must_use]
     fn with_allowance(allowance: &crate::contracts::FontAllowance) -> Self {
         Self {
@@ -310,10 +313,13 @@ impl FontTable {
             )),
             crate::css::FaceSource::Url { value, format } => {
                 if let Some(format) = format
-                    && !matches!(format.as_str(), "truetype" | "ttf")
+                    && !matches!(
+                        format.as_str(),
+                        "truetype" | "ttf" | "truetype-variations" | "opentype" | "collection"
+                    )
                 {
                     return Err(SourceRefusal::other(format!(
-                        "{format} is unsupported; only static TrueType is admitted"
+                        "{format} is unsupported; only TrueType outlines are admitted"
                     )));
                 }
                 if value
@@ -676,18 +682,6 @@ pub(crate) fn text_admission(text: &str) -> Result<(), &'static str> {
     if bidi.levels.iter().any(|level| level.number() != 0) {
         return Err("right-to-left or mixed-direction shaping is outside this bounded slice");
     }
-    if text.chars().any(|character| {
-        !matches!(
-            character.script(),
-            unicode_script::Script::Latin
-                | unicode_script::Script::Greek
-                | unicode_script::Script::Cyrillic
-                | unicode_script::Script::Common
-                | unicode_script::Script::Inherited
-        )
-    }) {
-        return Err("its script is outside Latin, Greek, Cyrillic, Common and Inherited");
-    }
     Ok(())
 }
 
@@ -698,9 +692,25 @@ fn source_name(source: &crate::css::FaceSource) -> String {
     }
 }
 
+fn admit(
+    bytes: Vec<u8>,
+    rule: &crate::css::FaceRule,
+    remaining: usize,
+) -> Result<ValidatedFace, SourceRefusal> {
+    let face =
+        standalone::standalone(bytes, rule.weight, rule.style).map_err(SourceRefusal::other)?;
+
+    if face.len() > remaining {
+        return Err(SourceRefusal {
+            detail: "the accepted-byte limit was reached".to_owned(),
+            aggregate_limit: true,
+        });
+    }
+    validate(face).map_err(SourceRefusal::other)
+}
+
 fn validate(bytes: Vec<u8>) -> Result<ValidatedFace, &'static str> {
     match bytes.get(..4) {
-        Some(b"ttcf") => return Err("font collections are unsupported"),
         Some(b"OTTO") => return Err("CFF/OpenType outlines are unsupported"),
         Some(b"wOFF" | b"wOF2") => return Err("WOFF and WOFF2 are unsupported"),
         _ => {}
@@ -733,9 +743,6 @@ fn validate(bytes: Vec<u8>) -> Result<ValidatedFace, &'static str> {
         })
     {
         return Err("glyph count and loca/glyf bounds disagree");
-    }
-    if font.fvar().is_ok() {
-        return Err("variable fonts are unsupported");
     }
     if font.cff().is_ok() || font.cff2().is_ok() {
         return Err("CFF outlines are unsupported");
@@ -785,7 +792,10 @@ fn decode_data(value: &str, limit: usize) -> Result<Vec<u8>, String> {
     };
     if !matches!(
         meta.to_ascii_lowercase().as_str(),
-        "font/ttf;base64" | "application/x-font-ttf;base64"
+        "font/ttf;base64"
+            | "application/x-font-ttf;base64"
+            | "font/sfnt;base64"
+            | "font/collection;base64"
     ) {
         return Err("data font must declare font/ttf and base64".to_owned());
     }

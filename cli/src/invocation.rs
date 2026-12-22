@@ -3,8 +3,10 @@ use std::path::PathBuf;
 
 use crate::contracts::{
     Destination, EXTERNAL_LINKS_DISABLE, EXTERNAL_LINKS_ENABLE, EndpointSelection, Error,
-    ExternalLinkSelection, Invocation, Margins, Notice, Orientation, Request, STREAM,
-    USER_STYLESHEET_TRANSLATION, UserStylesheetForm, UserStylesheetSelection,
+    ExternalLinkSelection, INTERNAL_LINKS_DISABLE, INTERNAL_LINKS_ENABLE, InternalLinkSelection,
+    Invocation, Margins, Notice, OUTLINE_DEPTH_CLAMP, Orientation, Request, STREAM,
+    USER_STYLESHEET_TRANSLATION, UserStylesheetForm, UserStylesheetSelection, parse_dpi,
+    parse_orientation, parse_outline_depth, points, unit,
 };
 use crate::flags::{self, Disposition, Value};
 
@@ -132,12 +134,16 @@ fn finish(
     if let Some(notice) = external_link_notice(settings.external_links) {
         notices.push(notice);
     }
+    if let Some(notice) = internal_link_notice(settings.internal_links) {
+        notices.push(notice);
+    }
 
     let device_dpi = if settings.quirks {
         None
     } else {
         settings.raw_dpi.as_deref().map(parse_dpi).transpose()?
     };
+    let bookmark_depth = outline_depth(settings.raw_outline_depth.as_deref(), &mut notices)?;
     let user_stylesheet = match resolve_user_stylesheet(settings.raw_user_stylesheet.take()) {
         UserStylesheetSelection::Absent => None,
         UserStylesheetSelection::Cleared => {
@@ -190,6 +196,9 @@ fn finish(
             medium: settings.medium.unwrap_or_default(),
             images: settings.images,
             external_links: settings.external_links.output(),
+            internal_links: settings.internal_links.output(),
+            bookmarks: settings.bookmarks,
+            bookmark_depth,
             furniture: settings.furniture,
             mode,
         }),
@@ -323,6 +332,11 @@ struct Settings {
     medium: Option<sole_htmltopdf::Medium>,
     images: sole_htmltopdf::Images,
     external_links: ExternalLinkSelection,
+    internal_links: InternalLinkSelection,
+
+    bookmarks: sole_htmltopdf::BookmarkChoice,
+
+    raw_outline_depth: Option<OsString>,
 
     furniture: crate::furniture::Raw,
 }
@@ -394,35 +408,32 @@ fn external_link_notice(choice: ExternalLinkSelection) -> Option<Notice> {
     Some(Notice::Translated { flag, difference })
 }
 
-#[must_use = "invalid modern DPI must be reported"]
-fn parse_dpi(value: &OsStr) -> Result<sole_htmltopdf::DeviceDpi, Error> {
-    let invalid = || Error::InvalidValue {
-        name: "--dpi",
-        value: value.to_str().unwrap_or("<non-UTF8>").to_owned(),
-        expected: "a positive integer from 1 to 4294967295, such as 96",
+#[must_use]
+fn internal_link_notice(choice: InternalLinkSelection) -> Option<Notice> {
+    let (flag, difference) = match choice {
+        InternalLinkSelection::Absent => return None,
+        InternalLinkSelection::Enabled => ("--enable-internal-links", INTERNAL_LINKS_ENABLE),
+        InternalLinkSelection::Disabled => ("--disable-internal-links", INTERNAL_LINKS_DISABLE),
     };
-    let text = value.to_str().ok_or_else(invalid)?.trim_ascii();
-    let digits = text.strip_prefix('+').unwrap_or(text);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(invalid());
-    }
-    let number = digits.parse::<u32>().map_err(|_| invalid())?;
-    sole_htmltopdf::DeviceDpi::try_new(number).map_err(|_| invalid())
+    Some(Notice::Translated { flag, difference })
 }
 
-#[must_use = "invalid orientation values must be reported"]
-fn parse_orientation(value: String, name: &'static str) -> Result<Orientation, Error> {
-    if value.eq_ignore_ascii_case("Landscape") {
-        Ok(Orientation::Landscape)
-    } else if value.eq_ignore_ascii_case("Portrait") {
-        Ok(Orientation::Portrait)
-    } else {
-        Err(Error::InvalidValue {
-            name,
-            value,
-            expected: "Portrait or Landscape",
-        })
+#[must_use = "an invalid outline depth must be reported"]
+fn outline_depth(
+    raw: Option<&OsStr>,
+    notices: &mut Vec<Notice>,
+) -> Result<sole_htmltopdf::BookmarkDepth, Error> {
+    let Some(raw) = raw else {
+        return Ok(sole_htmltopdf::BookmarkDepth::default());
+    };
+    let (depth, clamped) = parse_outline_depth(raw)?;
+    if clamped {
+        notices.push(Notice::Translated {
+            flag: "--outline-depth",
+            difference: OUTLINE_DEPTH_CLAMP,
+        });
     }
+    Ok(depth)
 }
 
 fn apply(long: &'static str, values: &[OsString], settings: &mut Settings) -> Result<(), Error> {
@@ -516,6 +527,12 @@ fn apply(long: &'static str, values: &[OsString], settings: &mut Settings) -> Re
         }
         "--enable-external-links" => settings.external_links = ExternalLinkSelection::Enabled,
         "--disable-external-links" => settings.external_links = ExternalLinkSelection::Disabled,
+        "--enable-internal-links" => settings.internal_links = InternalLinkSelection::Enabled,
+        "--disable-internal-links" => settings.internal_links = InternalLinkSelection::Disabled,
+        "--outline" => settings.bookmarks = sole_htmltopdf::BookmarkChoice::Enabled,
+        "--no-outline" => settings.bookmarks = sole_htmltopdf::BookmarkChoice::Disabled,
+
+        "--outline-depth" => settings.raw_outline_depth = values.first().cloned(),
 
         "--images" => settings.images = sole_htmltopdf::Images::On,
         "--no-images" => settings.images = sole_htmltopdf::Images::Off,
@@ -579,51 +596,4 @@ fn apply_path_input(
         }
         _ => None,
     }
-}
-
-fn points(text: &str, name: &'static str) -> Result<f32, Error> {
-    let trimmed = text.trim();
-    let number = trimmed.strip_suffix("pt").unwrap_or(trimmed).trim();
-    let invalid = || Error::InvalidValue {
-        name,
-        value: text.to_owned(),
-        expected: "a font size in points, such as 12 or 12pt",
-    };
-    let value: f32 = number.parse().map_err(|_| invalid())?;
-    if !value.is_finite() || value <= 0.0 {
-        return Err(invalid());
-    }
-    Ok(value)
-}
-
-fn unit(text: &str, name: &'static str) -> Result<f32, Error> {
-    let trimmed = text.trim();
-    let split = trimmed
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(trimmed.len());
-    let (number, suffix) = trimmed.split_at(split);
-    let invalid = || Error::InvalidValue {
-        name,
-        value: text.to_owned(),
-        expected: "a length such as 10mm, 1cm, 1in, 72pt or 96px",
-    };
-    let value: f32 = number.parse().map_err(|_| invalid())?;
-
-    if !value.is_finite() || value < 0.0 {
-        return Err(invalid());
-    }
-    let points = match suffix.trim().to_ascii_lowercase().as_str() {
-        "" | "mm" | "millimeter" => value * 72.0 / 25.4,
-        "cm" | "centimeter" => value * 720.0 / 25.4,
-        "m" | "meter" => value * 72_000.0 / 25.4,
-        "in" | "inch" => value * 72.0,
-        "pt" | "point" => value,
-        "pc" | "pica" => value * 12.0,
-        "didot" => value * 1.07,
-        "cicero" => value * 12.84,
-
-        "px" | "pixel" => value * 72.0 / 96.0,
-        _ => return Err(invalid()),
-    };
-    Ok(points)
 }

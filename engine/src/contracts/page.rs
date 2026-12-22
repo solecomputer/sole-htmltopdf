@@ -14,6 +14,18 @@ pub(crate) enum PageEdge {
     Left,
 }
 
+impl PageEdge {
+    #[must_use]
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Winner<T> {
     value: T,
@@ -96,6 +108,10 @@ impl AuthorPage {
             || self.right.is_some()
             || self.bottom.is_some()
             || self.left.is_some()
+    }
+
+    pub(crate) fn without_size(self) -> Self {
+        Self { size: None, ..self }
     }
 }
 

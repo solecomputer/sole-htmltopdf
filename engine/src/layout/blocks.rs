@@ -1,9 +1,10 @@
-use super::contracts::{Decoration, OwnBorder, Sink};
+use super::contracts::{Backdrop, BoxPaint, Decoration, OwnBorder, Sink};
 use super::inline::{BoxStyle, InlinePiece, Run, emit_pieces, gather};
 use super::tables::place_table;
 use crate::contracts::{
     BoxNode, BoxTree, Display, Error, FlowUnit, FlowUnits, FragmentTree, InlineContent, Length,
 };
+use crate::layout::inline::Picture;
 
 pub(crate) fn flow(
     boxes: BoxTree,
@@ -19,22 +20,33 @@ pub(crate) fn flow(
     let mut pending = Collapse::default();
     let mut decorations = Vec::new();
     let mut ignored_borders = 0_usize;
+    let mut unmeasured_baselines = 0_usize;
     let mut not_enclosing = 0_usize;
     let mut trimmed_leading = (0_usize, 0.0_f32);
     let mut escaped = crate::layout::contracts::Escapes::default();
-    let mut overrun = (0_usize, 0.0_f32);
+    let mut overrun = crate::layout::LineOverruns::default();
     let mut refitted = (0_usize, 1.0_f32);
+    let mut limited = crate::contracts::ShortestLimits::default();
+    let mut columns = crate::layout::contracts::ColumnLosses::default();
+    let mut breaks = crate::layout::Breaks::default();
+    let requested = break_requests(&boxes.root).saturating_add(row_avoid_requests(&boxes.root));
+    let unkept = unkeepable(&boxes.root);
     let mut sink = Sink {
+        breaks: Some(&mut breaks),
+        measuring: false,
         units: &mut units,
         usable,
         decorations: &mut decorations,
         ignored_borders: &mut ignored_borders,
+        unmeasured_baselines: &mut unmeasured_baselines,
         not_enclosing: &mut not_enclosing,
         trimmed_leading: &mut trimmed_leading,
         sheet,
         escaped: &mut escaped,
         overrun: &mut overrun,
         refitted: &mut refitted,
+        limited: &mut limited,
+        columns: &mut columns,
     };
 
     let canvas = boxes.canvas;
@@ -47,20 +59,81 @@ pub(crate) fn flow(
         OwnBorder::Emit,
     )?;
 
+    let content_bottom = cursor;
     pending.flush_into(&mut cursor);
 
+    breaks.unfollowed_sides = breaks
+        .points
+        .iter()
+        .filter(|point| point.unit >= units.len() && point.side.is_some())
+        .count();
+    breaks.points.retain(|point| point.unit < units.len());
+
+    breaks.ignored = requested
+        .saturating_sub(breaks.applied)
+        .saturating_add(unkept);
+
     Ok(FragmentTree {
+        breaks,
         units,
         canvas,
         decorations,
         borders_on_rows: ignored_borders,
+        columns,
+        unmeasured_baselines,
         borders_not_enclosing: not_enclosing,
         trimmed_leading,
         escaped,
         overrun,
         refitted,
-        content_height: Length::try_new(cursor, "computing the content height")?,
+        limited,
+        content_height: Length::try_new(content_bottom, "computing the content height")?,
     })
+}
+
+fn break_requests(node: &BoxNode) -> usize {
+    let own = [node.page_breaks.before, node.page_breaks.after]
+        .iter()
+        .filter(|side| side.forces())
+        .count();
+    node.children
+        .iter()
+        .map(break_requests)
+        .fold(own, usize::saturating_add)
+}
+
+fn row_avoid_requests(node: &BoxNode) -> usize {
+    tabled_row_avoids(node, false)
+}
+
+fn tabled_row_avoids(node: &BoxNode, collected: bool) -> usize {
+    let own = if collected && node.display == Display::Row {
+        [node.page_breaks.before, node.page_breaks.after]
+            .iter()
+            .filter(|side| **side == crate::contracts::PageBreak::Avoid)
+            .count()
+    } else {
+        0
+    };
+    let children_collected =
+        node.display == Display::Table || (collected && node.display == Display::RowGroup);
+    node.children
+        .iter()
+        .map(|child| tabled_row_avoids(child, children_collected))
+        .fold(own, usize::saturating_add)
+}
+
+fn unkeepable(node: &BoxNode) -> usize {
+    let column = matches!(node.display, Display::Flex | Display::InlineFlex)
+        && node.flex_container.direction == crate::contracts::FlexDirection::Column;
+    node.children
+        .iter()
+        .map(|child| {
+            let lost = child.page_breaks.inside == crate::contracts::BreakInside::Avoid
+                && (column || child.display == Display::RowGroup);
+            unkeepable(child).saturating_add(usize::from(lost))
+        })
+        .fold(0, usize::saturating_add)
 }
 
 #[derive(Clone, Copy)]
@@ -85,7 +158,8 @@ pub(super) fn record_border(
     own: OwnBorder,
     extent: Extent,
 ) -> Result<(), Error> {
-    let anything = border.any() || paints;
+    let coloured = matches!(surface, crate::contracts::Surface::Colour(_));
+    let anything = border.any() || paints || coloured;
     if !anything || own == OwnBorder::CallerRecords {
         return Ok(());
     }
@@ -107,7 +181,10 @@ pub(super) fn record_border(
         match sink.units.push(anchor) {
             Ok(()) => vec![index],
 
-            Err(Error::FlowOutOfOrder { .. }) => return Ok(()),
+            Err(Error::FlowOutOfOrder { .. }) => {
+                *sink.not_enclosing = sink.not_enclosing.saturating_add(1);
+                return Ok(());
+            }
 
             Err(other) => return Err(other),
         }
@@ -115,6 +192,25 @@ pub(super) fn record_border(
         members
     };
 
+    if let crate::contracts::Surface::Colour(colour) = surface {
+        let box_top = match extent.top {
+            Some(value) => value,
+            None => sink
+                .units
+                .as_slice()
+                .get(extent.first_unit)
+                .map_or(extent.empty_top, |unit| unit.top().get()),
+        };
+
+        sink.decorations.push(BoxPaint::Fill(Backdrop::new(
+            Length::try_new(box_top, "a backdrop's top")?,
+            Length::try_new(extent.bottom, "a backdrop's bottom")?,
+            Length::try_new(extent.left, "a backdrop's left")?,
+            Length::try_new(extent.width, "a backdrop's width")?,
+            colour,
+            members.clone(),
+        )?));
+    }
     if !border.any() {
         return Ok(());
     }
@@ -132,7 +228,7 @@ pub(super) fn record_border(
         members,
         sink.units,
     ) {
-        Ok(decoration) => sink.decorations.push(decoration),
+        Ok(decoration) => sink.decorations.push(BoxPaint::Border(decoration)),
         Err(Error::DecorationExtentDisagreesWithMembers { .. }) => {
             *sink.not_enclosing = sink.not_enclosing.saturating_add(1);
         }
@@ -156,7 +252,6 @@ pub(super) fn place(
 ) -> Result<(), Error> {
     let node_left_inset = node.border.left.used_width() + node.padding.left.get();
     let node_right_inset = node.border.right.used_width() + node.padding.right.get();
-    let left = outer.left() + node.margin.left.get() + node_left_inset;
     let filled = outer.extent()
         - node.margin.left.get()
         - node.margin.right.get()
@@ -178,6 +273,44 @@ pub(super) fn place(
         crate::contracts::Width::Percent(fraction) => declared_content(outer.extent() * fraction),
     };
 
+    let is_picture = matches!(
+        node.content,
+        crate::contracts::InlineContent::Placed(_) | crate::contracts::InlineContent::Vector(_)
+    );
+    let resolve_bound =
+        |bound: crate::contracts::Width| -> Result<Option<f32>, crate::contracts::Error> {
+            Ok(match bound {
+                crate::contracts::Width::Auto => None,
+                crate::contracts::Width::Fixed(spacing) => {
+                    Some(declared_content(spacing.resolve(node.font_size)?.get()))
+                }
+                crate::contracts::Width::Percent(fraction) => {
+                    Some(declared_content(outer.extent() * fraction))
+                }
+            })
+        };
+    let (max, min) = if is_picture {
+        (None, None)
+    } else {
+        (
+            resolve_bound(node.max_width)?,
+            resolve_bound(node.min_width)?,
+        )
+    };
+    let available = super::widths::bounded_width(available, max, min);
+
+    let left_margin = super::widths::resolved_left_margin(
+        outer.extent(),
+        available,
+        node_left_inset + node_right_inset,
+        super::widths::FixedSides {
+            left: node.margin.left.get(),
+            right: node.margin.right.get(),
+        },
+        node.auto_margins,
+    );
+    let left = outer.left() + left_margin + node_left_inset;
+
     let painted_left = left - node_left_inset;
     let painted_extent = available + node_left_inset + node_right_inset;
 
@@ -186,10 +319,25 @@ pub(super) fn place(
         || node.border.right.used_width() > 0.0
         || node.border.top.used_width() > 0.0
         || node.border.bottom.used_width() > 0.0;
-    record_if_off_the_sheet(sink, painted_left, painted_extent, node.width, paints);
+    record_if_off_the_sheet(
+        sink,
+        painted_left,
+        painted_extent,
+        node.width,
+        node.min_width,
+        paints,
+    );
 
     let node_paints = node.paints;
     let node_style = BoxStyle {
+        lines: if matches!(node.display, Display::Flex | Display::InlineFlex) {
+            crate::contracts::LineLimits::default()
+        } else {
+            node.page_breaks.lines
+        },
+
+        marks: node.marks.clone(),
+        white_space: node.white_space,
         link: node.link.clone(),
         face: node.face,
         authored_face: node.authored_face.clone(),
@@ -204,6 +352,7 @@ pub(super) fn place(
     let first_unit = sink.units.len();
 
     let own_border = node.border;
+    let inside = node.page_breaks.inside;
 
     pending.absorb(node.margin.top.get());
 
@@ -216,14 +365,43 @@ pub(super) fn place(
         None
     };
 
+    if let Some(anchor) = node.anchor {
+        let at_left =
+            crate::contracts::Length::try_new(painted_left, "a fragment mark's left edge")?;
+        match border_box_top {
+            Some(top) => sink.units.mark_next_at(
+                anchor,
+                at_left,
+                crate::contracts::Length::try_new(top, "a fragment mark's top edge")?,
+            ),
+            None => sink.units.mark_next(anchor, at_left),
+        }
+    }
+
     let mut inline: Vec<InlinePiece> = Vec::new();
 
     let bottom_edge = node.border.bottom.used_width() + node.padding.bottom.get();
     let node_display = node.display;
+    let (image_width, image_max_width) = (node.width, node.max_width);
     let flex_container = node.flex_container;
+
+    let column_count = node.column_count;
+    let column_width = node.column_width;
+    let column_gap = node.column_gap;
     let BoxNode {
-        content, children, ..
+        content,
+        children,
+        marker,
+        ..
     } = node;
+
+    let marker = match marker {
+        Some(marker) if marker.placement == crate::contracts::ListPosition::Inside => {
+            inline.extend(super::markers::inside_pieces(marker, &node_style)?);
+            None
+        }
+        other => other,
+    };
 
     #[allow(
         clippy::match_same_arms,
@@ -233,7 +411,23 @@ pub(super) fn place(
         InlineContent::Text(text) => inline.push(InlinePiece::Run(Run::of(&node_style, text))),
 
         InlineContent::Placed(image) => {
-            inline.push(InlinePiece::Image(image, node_style.link.clone()));
+            inline.push(InlinePiece::Image(Picture::new(
+                image,
+                node_style.link.clone(),
+                image_width,
+                image_max_width,
+                node_style.font_size,
+            )));
+        }
+
+        InlineContent::Vector(graphic) => {
+            inline.push(InlinePiece::Image(Picture::vector(
+                graphic,
+                node_style.link.clone(),
+                image_width,
+                image_max_width,
+                node_style.font_size,
+            )));
         }
 
         InlineContent::Replaced(_) => {}
@@ -273,6 +467,30 @@ pub(super) fn place(
                 sink,
             )?,
         }
+    } else if let Some(count) =
+        page_multicol_count(column_count, column_width, column_gap, available, sink)
+    {
+        emit_pieces(
+            &mut inline,
+            &node_style,
+            left,
+            available,
+            cursor,
+            pending,
+            sink,
+        )?;
+        super::columns::place_columns(
+            children,
+            &node_style,
+            count,
+            column_gap.resolve(available),
+            node_style.band,
+            left,
+            available,
+            cursor,
+            pending,
+            sink,
+        )?;
     } else {
         place_children(
             children,
@@ -295,7 +513,20 @@ pub(super) fn place(
         sink,
     )?;
 
+    if let Some(marker) = marker {
+        super::markers::attach(
+            marker,
+            &node_style,
+            painted_left,
+            first_unit,
+            cursor,
+            pending,
+            sink,
+        )?;
+    }
+
     let empty_top = close_bottom_edge(bottom_edge, cursor, pending);
+    sink.keep(inside, first_unit, border_box_top, *cursor);
     record_border(
         own_border,
         node_style.surface,
@@ -317,8 +548,38 @@ pub(super) fn place(
     Ok(())
 }
 
+fn page_multicol_count(
+    column_count: Option<u32>,
+    column_width: Option<crate::contracts::Length>,
+    column_gap: crate::contracts::ColumnGapBox,
+    available: f32,
+    sink: &mut Sink<'_>,
+) -> Option<usize> {
+    let used = super::columns::used_columns(
+        column_count,
+        column_width.map(crate::contracts::Length::get),
+        column_gap.resolve(available),
+        available,
+    );
+    let count = usize::try_from(used.count)
+        .ok()
+        .filter(|count| *count >= 2)?;
+    if sink.breaks.is_some() {
+        if used.clamped {
+            sink.columns.width_clamped = sink.columns.width_clamped.saturating_add(1);
+        }
+        Some(count)
+    } else {
+        sink.columns.nested = sink.columns.nested.saturating_add(1);
+        if matches!(column_gap, crate::contracts::ColumnGapBox::Percent(_)) {
+            sink.columns.nested_gaps = sink.columns.nested_gaps.saturating_add(1);
+        }
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn place_children(
+pub(super) fn place_children(
     children: Vec<BoxNode>,
     inline: &mut Vec<InlinePiece>,
     node_style: &BoxStyle,
@@ -329,18 +590,38 @@ fn place_children(
     sink: &mut Sink<'_>,
 ) -> Result<(), Error> {
     for child in children {
+        let breaks_pages = child.content == InlineContent::ForcedBreak
+            || !matches!(
+                child.display,
+                Display::Inline | Display::InlineFlex | Display::InlineBlock
+            );
+        let (before, after) = if breaks_pages {
+            (child.page_breaks.before, child.page_breaks.after)
+        } else {
+            Default::default()
+        };
+        if before != crate::contracts::PageBreak::Auto {
+            emit_pieces(inline, node_style, left, available, cursor, pending, sink)?;
+            sink.request_break(before, cursor, pending);
+        }
+
         match child.display {
             _ if child.content == InlineContent::ForcedBreak => {
+                if let Some(anchor) = child.anchor {
+                    inline.push(InlinePiece::Mark(anchor));
+                }
                 inline.push(InlinePiece::Break);
             }
             Display::Inline => gather(child, inline),
             Display::InlineFlex => inline.push(InlinePiece::Flex(Box::new(child))),
+            Display::InlineBlock => inline.push(InlinePiece::InlineBlock(Box::new(child))),
 
             Display::Table => {
                 emit_pieces(inline, node_style, left, available, cursor, pending, sink)?;
                 place_table(child, left, available, cursor, pending, sink)?;
             }
 
+            Display::Column | Display::ColumnGroup => {}
             Display::Block | Display::Flex | Display::RowGroup | Display::Row | Display::Cell => {
                 emit_pieces(inline, node_style, left, available, cursor, pending, sink)?;
                 place(
@@ -352,6 +633,10 @@ fn place_children(
                     OwnBorder::Emit,
                 )?;
             }
+        }
+        if after != crate::contracts::PageBreak::Auto {
+            emit_pieces(inline, node_style, left, available, cursor, pending, sink)?;
+            sink.request_break(after, cursor, pending);
         }
     }
     Ok(())
@@ -397,6 +682,7 @@ fn record_if_off_the_sheet(
     painted_left: f32,
     painted_extent: f32,
     width: crate::contracts::Width,
+    min_width: crate::contracts::Width,
     paints: bool,
 ) {
     if !paints {
@@ -405,6 +691,9 @@ fn record_if_off_the_sheet(
 
     let declared = matches!(
         width,
+        crate::contracts::Width::Fixed(_) | crate::contracts::Width::Percent(_)
+    ) || matches!(
+        min_width,
         crate::contracts::Width::Fixed(_) | crate::contracts::Width::Percent(_)
     );
     sink.escaped.record(

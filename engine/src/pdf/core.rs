@@ -1,351 +1,37 @@
-use std::collections::{BTreeMap, BTreeSet};
-
-use pdf_writer::types::{
-    ActionType, AnnotationType, CidFontType, FontFlags, Predictor, SystemInfo, UnicodeCmap,
-};
-use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
+use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 
 use crate::contracts::{
-    DisplayItem, DisplayList, ExternalLinks, OutputColours, OutputPolicy, PdfBytes, Warning,
+    DisplayItem, DisplayList, Error, OutputColours, OutputPolicy, PdfBand, PdfBytes, Warning,
 };
-use crate::encoding;
-use crate::metrics::Face;
-use read_fonts::TableProvider;
+use crate::reader_text::{self, Lane, Segment};
 
+use super::bookmarks::{
+    MAX_BOOKMARK_ITEMS, OutlineNode, allocate_outline, clamp_bookmarks, write_outline,
+};
 use super::colour;
 use super::contracts::{
     DocumentAssets, DocumentDisplay, DocumentDisplays, DocumentWrite, JoinedWritten, Paint, Written,
 };
+use super::fonts::{
+    EmbeddedFont, EmbeddedNames, FontObjects, MAX_SUBSET_BYTES_PER_DOCUMENT, allocate_fonts,
+    run_keys, write_embedded_fonts, write_fonts,
+};
+use super::images::{
+    NamedImage, draw_image, grayscale_image_warning, images_used, write_image_xobject,
+};
+use super::links::{
+    MAX_LINK_ANNOTATIONS, clamp_links, restrict_uri_annotations, write_link_annotation,
+};
+use super::reader::ReaderFonts;
 
-const MAX_LINK_ANNOTATIONS: usize = 10_000;
-
-const MAX_SUBSET_BYTES_PER_FACE: usize = 8 * 1024 * 1024;
-
-const MAX_SUBSET_BYTES_PER_DOCUMENT: usize = 32 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct CidKey {
-    glyph: u16,
-    extraction: String,
-}
-
-#[derive(Debug)]
-enum EmbeddedNames {
-    Singleton,
-    Compound { next: usize },
-}
-
-struct EmbeddedLabels {
-    base_name: Vec<u8>,
-    cmap_name: CmapName,
-}
-
-#[derive(Debug)]
-enum CmapName {
-    Singleton(Vec<u8>),
-    Compound(Vec<u8>),
-}
-
-impl CmapName {
-    #[must_use]
-    fn program(&self) -> &[u8] {
-        match self {
-            Self::Singleton(name) | Self::Compound(name) => name,
-        }
-    }
-
-    #[must_use]
-    fn dictionary<'a>(&'a self, resource: &'a [u8]) -> &'a [u8] {
-        match self {
-            Self::Singleton(_) => resource,
-            Self::Compound(name) => name,
-        }
-    }
-}
-
-impl EmbeddedNames {
-    #[must_use]
-    fn current(&self, position: usize, is_subset: bool) -> Option<EmbeddedLabels> {
-        match self {
-            Self::Singleton => Some(EmbeddedLabels {
-                base_name: format!("E27Subset{position}").into_bytes(),
-                cmap_name: CmapName::Singleton(format!("E27Unicode{position}").into_bytes()),
-            }),
-            Self::Compound { next } => {
-                let tag = subset_tag(*next)?;
-                Some(EmbeddedLabels {
-                    base_name: if is_subset {
-                        format!("{tag}+SoleFont{next}")
-                    } else {
-                        format!("SoleWholeFont{next}")
-                    }
-                    .into_bytes(),
-                    cmap_name: CmapName::Compound(format!("SoleUnicode{next}").into_bytes()),
-                })
-            }
-        }
-    }
-
-    fn advance(&mut self) {
-        if let Self::Compound { next } = self {
-            *next = next.saturating_add(1);
-        }
-    }
-}
-
-const SUBSET_TAG_WIDTH: usize = 6;
-
-const SUBSET_TAG_RADIX: usize = 26;
-
-#[must_use]
-fn subset_tag(mut ordinal: usize) -> Option<String> {
-    let mut tag = [b'A'; SUBSET_TAG_WIDTH];
-    for letter in tag.iter_mut().rev() {
-        let digit = u8::try_from(ordinal % SUBSET_TAG_RADIX).ok()?;
-        *letter = b'A'.checked_add(digit)?;
-        ordinal /= SUBSET_TAG_RADIX;
-    }
-    if ordinal != 0 {
-        return None;
-    }
-    String::from_utf8(tag.to_vec()).ok()
-}
-
-struct EmbeddedData {
-    face: crate::font::FontId,
-    resource: Vec<u8>,
-    base_name: Vec<u8>,
-    bytes: Vec<u8>,
-    cid_to_gid: Vec<u8>,
-    widths: Vec<f32>,
-    cmap: Vec<u8>,
-    cmap_name: CmapName,
-    cids: BTreeMap<CidKey, u16>,
-    bbox: [f32; 4],
-    ascent: f32,
-    descent: f32,
-}
-
-struct EmbeddedFont {
-    data: EmbeddedData,
-    type0: Ref,
-    cid_font: Ref,
-    descriptor: Ref,
-    font_file: Ref,
-    gid_map: Ref,
-    cmap: Ref,
-}
-
-fn emitted_gid(is_subset: bool, remapper: &subsetter::GlyphRemapper, original: u16) -> Option<u16> {
-    if is_subset {
-        remapper.get(original)
-    } else {
-        Some(original)
-    }
-}
-
-struct FontObjects {
-    base: Vec<(Face, Ref)>,
-    embedded: Vec<EmbeddedFont>,
-    unembedded: usize,
-}
-
-fn allocate_fonts(
-    list: &DisplayList,
-    fonts: &crate::font::FontTable,
-    alloc: &mut Ref,
-    subsets: &mut crate::contracts::Allowance<crate::contracts::SubsetBytes>,
-    names: &mut EmbeddedNames,
-) -> FontObjects {
-    let base = faces_used(list)
-        .into_iter()
-        .map(|face| (face, alloc.bump()))
-        .collect();
-    let (embedded_data, unembedded) =
-        prepare_embedded_fonts_bounded(list, fonts, subsets, MAX_SUBSET_BYTES_PER_FACE, names);
-    let embedded = embedded_data
-        .into_iter()
-        .map(|data| EmbeddedFont {
-            data,
-            type0: alloc.bump(),
-            cid_font: alloc.bump(),
-            descriptor: alloc.bump(),
-            font_file: alloc.bump(),
-            gid_map: alloc.bump(),
-            cmap: alloc.bump(),
-        })
-        .collect();
-    FontObjects {
-        base,
-        embedded,
-        unembedded,
-    }
-}
-
-fn run_keys(run: &crate::font::PositionedRun) -> Vec<CidKey> {
-    let mut seen = BTreeSet::new();
-    run.glyphs
-        .iter()
-        .map(|glyph| {
-            let extraction = if seen.insert(glyph.cluster) {
-                let start = usize::try_from(glyph.cluster).unwrap_or(run.source.len());
-
-                let end = run
-                    .glyphs
-                    .iter()
-                    .filter_map(|next| usize::try_from(next.cluster).ok())
-                    .filter(|next| *next > start)
-                    .min()
-                    .unwrap_or(run.source.len());
-                run.source.get(start..end).unwrap_or_default().to_owned()
-            } else {
-                String::new()
-            };
-            CidKey {
-                glyph: glyph.id,
-                extraction,
-            }
-        })
-        .collect()
-}
-
-fn authored_uses(list: &DisplayList) -> Vec<(crate::font::FontId, Vec<CidKey>)> {
-    let mut uses: Vec<(crate::font::FontId, Vec<CidKey>)> = Vec::new();
-    for page in &list.pages {
-        for item in &page.items {
-            let DisplayItem::Text {
-                positioned: Some(run),
-                ..
-            } = item
-            else {
-                continue;
-            };
-            let position = uses
-                .iter()
-                .position(|(face, _)| *face == run.face)
-                .unwrap_or_else(|| {
-                    uses.push((run.face, Vec::new()));
-                    uses.len().saturating_sub(1)
-                });
-            if let Some((_, keys)) = uses.get_mut(position) {
-                for key in run_keys(run) {
-                    if !keys.contains(&key) {
-                        keys.push(key);
-                    }
-                }
-            }
-        }
-    }
-    uses
-}
-
-#[must_use]
-fn prepare_embedded_fonts_bounded(
-    list: &DisplayList,
-    fonts: &crate::font::FontTable,
-    subsets: &mut crate::contracts::Allowance<crate::contracts::SubsetBytes>,
-    max_face_bytes: usize,
-    names: &mut EmbeddedNames,
-) -> (Vec<EmbeddedData>, usize) {
-    let mut prepared = Vec::new();
-    let mut refused = 0_usize;
-    for (position, (face, keys)) in authored_uses(list).into_iter().enumerate() {
-        if subsets.remaining() == 0 {
-            refused = refused.saturating_add(1);
-            continue;
-        }
-        let Some(entry) = fonts.entry(face) else {
-            refused = refused.saturating_add(1);
-            continue;
-        };
-        let Ok(font) = harfrust::FontRef::new(&entry.bytes) else {
-            refused = refused.saturating_add(1);
-            continue;
-        };
-        let Ok(head) = font.head() else {
-            refused = refused.saturating_add(1);
-            continue;
-        };
-        let Ok(hmtx) = font.hmtx() else {
-            refused = refused.saturating_add(1);
-            continue;
-        };
-        if keys.len() >= usize::from(u16::MAX) {
-            refused = refused.saturating_add(1);
-            continue;
-        }
-        let mut remapper = subsetter::GlyphRemapper::new();
-        for key in &keys {
-            remapper.remap(key.glyph);
-        }
-        let subset = subsetter::subset(&entry.bytes, 0, &remapper)
-            .ok()
-            .filter(|subset| subset.len() < entry.bytes.len());
-        let is_subset = subset.is_some();
-        let bytes = subset.unwrap_or_else(|| entry.bytes.to_vec());
-        if bytes.len() > max_face_bytes || bytes.len() > subsets.remaining() {
-            refused = refused.saturating_add(1);
-            continue;
-        }
-        let Some(labels) = names.current(position, is_subset) else {
-            refused = refused.saturating_add(1);
-            continue;
-        };
-        subsets.debit(bytes.len());
-
-        let mut cids = BTreeMap::new();
-        let mut cid_to_gid = vec![0_u8, 0_u8];
-        let mut widths = vec![0.0_f32];
-        let upem = f32::from(entry.units_per_em);
-        let info = SystemInfo {
-            registry: Str(b"Adobe"),
-            ordering: Str(b"Identity"),
-            supplement: 0,
-        };
-        let mut cmap = UnicodeCmap::new(Name(labels.cmap_name.program()), info);
-        for (index, key) in keys.into_iter().enumerate() {
-            let Ok(cid) = u16::try_from(index.saturating_add(1)) else {
-                continue;
-            };
-            let Some(emitted_gid) = emitted_gid(is_subset, &remapper, key.glyph) else {
-                continue;
-            };
-            cid_to_gid.extend_from_slice(&emitted_gid.to_be_bytes());
-            let advance = hmtx
-                .advance(read_fonts::types::GlyphId::new(u32::from(key.glyph)))
-                .map_or(0.0, |width| f32::from(width) * 1_000.0 / upem);
-            widths.push(advance);
-            cmap.pair_with_multiple(cid, key.extraction.chars());
-            cids.insert(key, cid);
-        }
-        let scale = 1_000.0 / upem;
-        prepared.push(EmbeddedData {
-            face,
-            resource: format!("EF{position}").into_bytes(),
-            base_name: labels.base_name,
-            bytes,
-            cid_to_gid,
-            widths,
-            cmap: cmap.finish().to_vec(),
-            cmap_name: labels.cmap_name,
-            cids,
-            bbox: [
-                f32::from(head.x_min()) * scale,
-                f32::from(head.y_min()) * scale,
-                f32::from(head.x_max()) * scale,
-                f32::from(head.y_max()) * scale,
-            ],
-            ascent: f32::from(entry.ascent) * scale,
-            descent: f32::from(entry.descent) * scale,
-        });
-        names.advance();
-    }
-    (prepared, refused)
-}
-
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one text item's drawing state; a struct would only rename the list"
+)]
 fn show_text(
     content: &mut Content,
-    bytes: &[u8],
+    segments: &[Segment<'_>],
+    reader: &ReaderFonts,
     x: crate::contracts::Length,
     y: crate::contracts::Length,
     font_size: crate::contracts::FontSize,
@@ -355,10 +41,17 @@ fn show_text(
     content.save_state();
     colour::fill(content, paint);
     content.begin_text();
-    content.set_font(Name(face.resource_name()), font_size.get());
-    content.next_line(x.get(), y.get());
 
-    content.show(Str(bytes));
+    if let Some(first) = segments.first().filter(|first| first.lane == Lane::Base)
+        && segments.len() == 1
+    {
+        content.set_font(Name(face.resource_name()), font_size.get());
+        content.next_line(x.get(), y.get());
+        content.show(Str(&crate::encoding::to_winansi(first.text)));
+    } else {
+        content.next_line(x.get(), y.get());
+        reader.show(content, segments, face.resource_name(), font_size.get());
+    }
     content.end_text();
     content.restore_state();
 }
@@ -378,135 +71,6 @@ fn fill_rect(
     content.restore_state();
 }
 
-fn draw_image(
-    content: &mut Content,
-    name: Name<'_>,
-    x: crate::contracts::Length,
-    y: crate::contracts::Length,
-    width: crate::contracts::Length,
-    height: crate::contracts::Length,
-) {
-    content.save_state();
-    content.transform([width.get(), 0.0, 0.0, height.get(), x.get(), y.get()]);
-    content.x_object(name);
-    content.restore_state();
-}
-
-fn write_image_xobject(pdf: &mut Pdf, id: Ref, image: &crate::image::Embeddable) {
-    let mut xobject = pdf.image_xobject(id, image.bytes());
-    xobject
-        .width(i32::from(image.width()))
-        .height(i32::from(image.height()))
-        .bits_per_component(8);
-    match image.colour() {
-        crate::image::ColourSpace::Gray => xobject.color_space().device_gray(),
-        crate::image::ColourSpace::Rgb => xobject.color_space().device_rgb(),
-    }
-    match image.payload() {
-        crate::image::Payload::JpegFile => {
-            xobject.filter(Filter::DctDecode);
-        }
-        crate::image::Payload::PngIdat => {
-            xobject.filter(Filter::FlateDecode);
-            xobject
-                .decode_parms()
-                .predictor(Predictor::PngOptimum)
-                .colors(i32::from(image.colour().components()))
-                .bits_per_component(8)
-                .columns(i32::from(image.width()));
-        }
-    }
-    xobject.finish();
-}
-
-fn images_used(list: &DisplayList) -> Vec<usize> {
-    let mut used: Vec<usize> = Vec::new();
-    for page in &list.pages {
-        for item in &page.items {
-            if let DisplayItem::Image { asset, .. } = item
-                && !used.contains(asset)
-            {
-                used.push(*asset);
-            }
-        }
-    }
-    used
-}
-
-fn faces_used(list: &DisplayList) -> Vec<Face> {
-    let mut faces: Vec<Face> = Vec::new();
-    for page in &list.pages {
-        for item in &page.items {
-            if let DisplayItem::Text { face, .. } = item
-                && !faces.contains(face)
-            {
-                faces.push(*face);
-            }
-        }
-    }
-    faces
-}
-
-fn write_fonts(pdf: &mut Pdf, font_ids: &[(Face, Ref)]) {
-    for (face, font_id) in font_ids {
-        pdf.type1_font(*font_id)
-            .base_font(Name(face.base_font().as_bytes()))
-            .encoding_predefined(Name(b"WinAnsiEncoding"))
-            .finish();
-    }
-}
-
-fn write_embedded_fonts(pdf: &mut Pdf, fonts: &[EmbeddedFont]) {
-    let info = SystemInfo {
-        registry: Str(b"Adobe"),
-        ordering: Str(b"Identity"),
-        supplement: 0,
-    };
-    for font in fonts {
-        let base_name = Name(&font.data.base_name);
-        pdf.type0_font(font.type0)
-            .base_font(base_name)
-            .encoding_predefined(Name(b"Identity-H"))
-            .descendant_font(font.cid_font)
-            .to_unicode(font.cmap);
-        let mut cid_font = pdf.cid_font(font.cid_font);
-        cid_font
-            .subtype(CidFontType::Type2)
-            .base_font(base_name)
-            .system_info(info)
-            .font_descriptor(font.descriptor)
-            .default_width(0.0)
-            .cid_to_gid_map_stream(font.gid_map);
-        cid_font
-            .widths()
-            .consecutive(0, font.data.widths.iter().copied());
-        cid_font.finish();
-
-        pdf.font_descriptor(font.descriptor)
-            .name(base_name)
-            .flags(FontFlags::NON_SYMBOLIC)
-            .bbox(Rect::new(
-                font.data.bbox[0],
-                font.data.bbox[1],
-                font.data.bbox[2],
-                font.data.bbox[3],
-            ))
-            .italic_angle(0.0)
-            .ascent(font.data.ascent)
-            .descent(font.data.descent)
-            .cap_height(font.data.ascent)
-            .stem_v(80.0)
-            .font_file2(font.font_file);
-        let length = i32::try_from(font.data.bytes.len()).unwrap_or(i32::MAX);
-        pdf.stream(font.font_file, &font.data.bytes)
-            .pair(Name(b"Length1"), length);
-        pdf.stream(font.gid_map, &font.data.cid_to_gid);
-        pdf.cmap(font.cmap, &font.data.cmap)
-            .name(Name(font.data.cmap_name.dictionary(&font.data.resource)))
-            .system_info(info);
-    }
-}
-
 fn show_authored_text(
     content: &mut Content,
     run: &crate::font::PositionedRun,
@@ -519,11 +83,11 @@ fn show_authored_text(
     content.save_state();
     colour::fill(content, paint);
     content.begin_text();
-    content.set_font(Name(&font.data.resource), font_size.get());
+    content.set_font(Name(font.resource()), font_size.get());
     let keys = run_keys(run);
     let mut advance = 0.0_f32;
     for (glyph, key) in run.glyphs.iter().zip(keys) {
-        let Some(cid) = font.data.cids.get(&key).copied() else {
+        let Some(cid) = font.cid(&key) else {
             continue;
         };
         content.set_text_matrix([
@@ -559,9 +123,8 @@ struct PageObject {
 fn write_page_object(
     pdf: &mut Pdf,
     ids: PageObject,
-    font_ids: &[(Face, Ref)],
-    embedded: &[EmbeddedFont],
-    on_this_page: &[&(usize, Ref, Vec<u8>)],
+    font_objects: &FontObjects,
+    on_this_page: &[&NamedImage],
 ) {
     let (width, height) = ids.size;
     let mut page_object = pdf.page(ids.page_id);
@@ -574,17 +137,20 @@ fn write_page_object(
     }
     let mut resources = page_object.resources();
     let mut fonts = resources.fonts();
-    for (face, font_id) in font_ids {
+    for (face, font_id) in font_objects.base() {
         fonts.pair(Name(face.resource_name()), *font_id);
     }
-    for font in embedded {
-        fonts.pair(Name(&font.data.resource), font.type0);
+    for font in font_objects.embedded() {
+        fonts.pair(Name(font.resource()), font.type0());
+    }
+    for (resource, id) in font_objects.reader().resources() {
+        fonts.pair(Name(&resource), id);
     }
     fonts.finish();
 
     if !on_this_page.is_empty() {
         let mut xobjects = resources.x_objects();
-        for (_, id, name) in on_this_page {
+        for (_, id, name, _) in on_this_page {
             xobjects.pair(Name(name), *id);
         }
         xobjects.finish();
@@ -593,51 +159,9 @@ fn write_page_object(
     page_object.finish();
 }
 
-fn write_link_annotation(pdf: &mut Pdf, id: Ref, link: &crate::contracts::PdfLink) {
-    let mut annotation = pdf.annotation(id);
-    annotation.subtype(AnnotationType::Link).rect(Rect::new(
-        link.x.get(),
-        link.y.get(),
-        link.x.get() + link.width.get(),
-        link.y.get() + link.height.get(),
-    ));
-    annotation.border(0.0, 0.0, 0.0, None);
-    annotation
-        .action()
-        .action_type(ActionType::Uri)
-        .uri(Str(link.target.as_str().as_bytes()));
-    annotation.finish();
-}
-
-fn restrict_uri_annotations(list: &mut DisplayList, choice: ExternalLinks) {
-    match choice {
-        ExternalLinks::Enabled => {}
-        ExternalLinks::Disabled => {
-            for page in &mut list.pages {
-                page.links.clear();
-            }
-        }
-    }
-}
-
-fn clamp_links(
-    list: &mut DisplayList,
-    allowance: &mut crate::contracts::Allowance<crate::contracts::PdfLinks>,
-) -> usize {
-    let mut remaining = allowance.remaining();
-    let mut omitted = 0_usize;
-    for page in &mut list.pages {
-        let retained = page.links.len().min(remaining);
-        omitted = omitted.saturating_add(page.links.len().saturating_sub(retained));
-        page.links.truncate(retained);
-        remaining = remaining.saturating_sub(retained);
-        allowance.debit(retained);
-    }
-    omitted
-}
-
 fn finish_warnings(
     omitted_links: usize,
+    omitted_bookmarks: usize,
     undrawable: usize,
     unembedded_fonts: usize,
     unrepresentable: usize,
@@ -648,6 +172,12 @@ fn finish_warnings(
         warnings.push(Warning::LinkAnnotationsOmitted {
             count: omitted_links,
             limit: MAX_LINK_ANNOTATIONS,
+        });
+    }
+    if omitted_bookmarks > 0 {
+        warnings.push(Warning::BookmarksOmitted {
+            count: omitted_bookmarks,
+            limit: MAX_BOOKMARK_ITEMS,
         });
     }
 
@@ -680,22 +210,37 @@ struct Ink {
     undrawable: usize,
 }
 
-fn page_content(
-    items: Vec<DisplayItem>,
-    on_this_page: &[&(usize, Ref, Vec<u8>)],
-    embedded: &[EmbeddedFont],
-    sheet: (f32, f32),
-    output_colours: OutputColours,
-) -> Ink {
-    let mut unrepresentable = 0_usize;
-    let mut first_unrepresentable: Option<char> = None;
-    let mut undrawable = 0_usize;
+fn clipped_to(sheet: (f32, f32)) -> Content {
     let mut content = Content::new();
-
     content.save_state();
     content.rect(0.0, 0.0, sheet.0, sheet.1);
     content.clip_nonzero();
     content.end_path();
+    content
+}
+
+fn note_unshown((count, first): &mut (usize, Option<char>), segments: &[Segment<'_>]) {
+    for segment in segments.iter().filter(|s| s.lane != Lane::Base) {
+        *count = count.saturating_add(segment.text.chars().count());
+        *first = first.or(segment.text.chars().next());
+    }
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one ordered match over every painted item, so the painter's order stays in one place"
+)]
+fn page_content(
+    items: Vec<DisplayItem>,
+    on_this_page: &[&NamedImage],
+    font_objects: &FontObjects,
+    sheet: (f32, f32),
+    output_colours: OutputColours,
+) -> Ink {
+    let mut lacking = (0_usize, None::<char>);
+    let mut undrawable = 0_usize;
+
+    let mut content = clipped_to(sheet);
 
     for item in items {
         match item {
@@ -711,33 +256,35 @@ fn page_content(
                 positioned,
             } => {
                 if let Some(band) = clip {
-                    content.save_state();
-
-                    content.rect(0.0, band.y.get(), sheet.0, band.height.get());
-                    content.clip_nonzero();
-                    content.end_path();
+                    clip_to_band(&mut content, band, sheet);
                 }
                 if continued {
-                    content
-                        .begin_marked_content_with_properties(Name(b"Span"))
-                        .properties()
-                        .actual_text(TextStr(""));
+                    begin_actual_text_span(&mut content);
                 }
                 let paint = colour::select(colour, output_colours);
                 if let Some(run) = positioned.as_ref()
-                    && let Some(font) = embedded.iter().find(|font| font.data.face == run.face)
+                    && let Some(font) = font_objects
+                        .embedded()
+                        .iter()
+                        .find(|font| font.face() == run.face)
                 {
                     show_authored_text(&mut content, run, font, x, y, font_size, paint);
                 } else {
-                    let encoded = encoding::to_winansi(&text);
+                    let segments = reader_text::segments(&text);
 
                     if !continued {
-                        unrepresentable = unrepresentable.saturating_add(encoded.unrepresentable);
-                        if first_unrepresentable.is_none() {
-                            first_unrepresentable = encoded.first_unrepresentable;
-                        }
+                        note_unshown(&mut lacking, &segments);
                     }
-                    show_text(&mut content, &encoded.bytes, x, y, font_size, face, paint);
+                    show_text(
+                        &mut content,
+                        &segments,
+                        font_objects.reader(),
+                        x,
+                        y,
+                        font_size,
+                        face,
+                        paint,
+                    );
                 }
                 if continued {
                     content.end_marked_content();
@@ -756,6 +303,28 @@ fn page_content(
                 let paint = colour::select(colour, output_colours);
                 fill_rect(&mut content, x, y, width, height, paint);
             }
+            DisplayItem::Ring {
+                x,
+                y,
+                diameter,
+                stroke,
+                colour,
+            } => {
+                let paint = colour::select(colour, output_colours);
+                super::ring::fill(&mut content, (x, y), diameter, stroke, paint);
+            }
+            DisplayItem::Wave {
+                ribbon,
+                colour,
+                clip,
+            } => super::wave::fill(&mut content, ribbon, clip, colour, output_colours),
+            DisplayItem::Vector {
+                graphic,
+                x,
+                y,
+                width,
+                height,
+            } => super::vector::fill(&mut content, &graphic, x, y, width, height, output_colours),
             DisplayItem::Image {
                 asset,
                 x,
@@ -763,8 +332,8 @@ fn page_content(
                 width,
                 height,
             } => match on_this_page.iter().find(|(id, ..)| *id == asset) {
-                Some((_, _, name)) => {
-                    draw_image(&mut content, Name(name), x, y, width, height);
+                Some((_, _, name, orientation)) => {
+                    draw_image(&mut content, Name(name), x, y, width, height, *orientation);
                 }
                 None => undrawable = undrawable.saturating_add(1),
             },
@@ -775,33 +344,24 @@ fn page_content(
 
     Ink {
         content,
-        unrepresentable,
-        first_unrepresentable,
+        unrepresentable: lacking.0,
+        first_unrepresentable: lacking.1,
         undrawable,
     }
 }
 
-#[must_use]
-fn grayscale_image_warning(
-    drawn: &[usize],
-    assets: &crate::contracts::Assets,
-    output_colours: OutputColours,
-) -> Option<Warning> {
-    match output_colours {
-        OutputColours::Original => None,
-        OutputColours::Grayscale => {
-            let count = drawn
-                .iter()
-                .filter_map(|asset| assets.get(crate::contracts::AssetId::from_index(*asset)))
-                .filter(|image| matches!(image.colour(), crate::image::ColourSpace::Rgb))
-                .count();
-            if count == 0 {
-                None
-            } else {
-                Some(Warning::GrayscaleImagesUnchanged { count })
-            }
-        }
-    }
+fn clip_to_band(content: &mut Content, band: PdfBand, sheet: (f32, f32)) {
+    content.save_state();
+    content.rect(0.0, band.y.get(), sheet.0, band.height.get());
+    content.clip_nonzero();
+    content.end_path();
+}
+
+fn begin_actual_text_span(content: &mut Content) {
+    content
+        .begin_marked_content_with_properties(Name(b"Span"))
+        .properties()
+        .actual_text(TextStr(""));
 }
 
 fn write_document_info(pdf: &mut Pdf, id: Ref, title: Option<&str>) {
@@ -814,13 +374,12 @@ fn write_document_info(pdf: &mut Pdf, id: Ref, title: Option<&str>) {
     info.finish();
 }
 
-#[must_use]
 pub(crate) fn write(
     list: DisplayList,
     title: Option<&str>,
     assets: &crate::contracts::Assets,
     output_policy: OutputPolicy,
-) -> Written {
+) -> Result<Written, Error> {
     let written = write_documents(
         DocumentDisplays {
             first: DocumentDisplay {
@@ -833,7 +392,8 @@ pub(crate) fn write(
         title,
         output_policy,
     );
-    Written {
+    let written = written?;
+    Ok(Written {
         pdf: written.pdf,
         warnings: written
             .documents
@@ -847,20 +407,25 @@ pub(crate) fn write(
                 document.warnings
             })
             .collect(),
-    }
+    })
 }
 
 struct PreparedPacket<'a> {
     packet: DocumentDisplay<'a>,
     fonts: FontObjects,
-    image_ids: Vec<(usize, Ref, Vec<u8>)>,
+    image_ids: Vec<NamedImage>,
+
+    mask_ids: Vec<(usize, Ref)>,
     omitted_links: usize,
+    omitted_bookmarks: usize,
     grayscale_notice: Option<Warning>,
 }
 
 struct AllocatedPacket<'a> {
     prepared: PreparedPacket<'a>,
     pages: Vec<(Ref, Ref, Vec<Ref>)>,
+
+    outline: Vec<OutlineNode>,
 }
 
 #[must_use]
@@ -868,12 +433,16 @@ fn prepare_packet<'a>(
     mut packet: DocumentDisplay<'a>,
     alloc: &mut Ref,
     links: &mut crate::contracts::Allowance<crate::contracts::PdfLinks>,
+    bookmarks: &mut crate::contracts::Allowance<crate::contracts::PdfBookmarks>,
     subsets: &mut crate::contracts::Allowance<crate::contracts::SubsetBytes>,
     names: &mut EmbeddedNames,
     output_policy: OutputPolicy,
 ) -> PreparedPacket<'a> {
     restrict_uri_annotations(&mut packet.list, output_policy.external_links);
     let omitted_links = clamp_links(&mut packet.list, links);
+    let (kept_bookmarks, omitted_bookmarks) =
+        clamp_bookmarks(std::mem::take(&mut packet.list.bookmarks), bookmarks);
+    packet.list.bookmarks = kept_bookmarks;
     let fonts = allocate_fonts(
         &packet.list,
         &packet.assets.as_assets().fonts,
@@ -885,23 +454,50 @@ fn prepare_packet<'a>(
     let drawn = images_used(&packet.list);
     let grayscale_notice =
         grayscale_image_warning(&drawn, packet.assets.as_assets(), output_policy.colours);
-    let image_ids: Vec<(usize, Ref, Vec<u8>)> = drawn
+    let image_ids: Vec<NamedImage> = drawn
         .iter()
         .enumerate()
-        .map(|(position, asset)| (*asset, alloc.bump(), format!("Im{position}").into_bytes()))
+        .map(|(position, asset)| {
+            let orientation = packet
+                .assets
+                .as_assets()
+                .get(crate::contracts::AssetId::from_index(*asset))
+                .map_or(
+                    crate::image::Orientation::Upright,
+                    crate::image::Embeddable::orientation,
+                );
+            let name = format!("Im{position}").into_bytes();
+            (*asset, alloc.bump(), name, orientation)
+        })
+        .collect();
+    let mask_ids = drawn
+        .iter()
+        .filter(|asset| {
+            packet
+                .assets
+                .as_assets()
+                .get(crate::contracts::AssetId::from_index(**asset))
+                .is_some_and(|image| image.alpha().is_some())
+        })
+        .map(|asset| (*asset, alloc.bump()))
         .collect();
     PreparedPacket {
         packet,
         fonts,
         image_ids,
+        mask_ids,
         omitted_links,
+        omitted_bookmarks,
         grayscale_notice,
     }
 }
 
-#[must_use]
-fn allocate_packet<'a>(prepared: PreparedPacket<'a>, alloc: &mut Ref) -> AllocatedPacket<'a> {
-    let pages = prepared
+#[must_use = "the allocated packet must be written, or its error reported"]
+fn allocate_packet<'a>(
+    mut prepared: PreparedPacket<'a>,
+    alloc: &mut Ref,
+) -> Result<AllocatedPacket<'a>, Error> {
+    let pages: Vec<(Ref, Ref, Vec<Ref>)> = prepared
         .packet
         .list
         .pages
@@ -913,25 +509,35 @@ fn allocate_packet<'a>(prepared: PreparedPacket<'a>, alloc: &mut Ref) -> Allocat
             (page_id, content_id, annotations)
         })
         .collect();
-    AllocatedPacket { prepared, pages }
+
+    let page_refs: Vec<Ref> = pages.iter().map(|(page_id, _, _)| *page_id).collect();
+    let tree = std::mem::take(&mut prepared.packet.list.bookmarks);
+    let outline = allocate_outline(tree, &page_refs, alloc)?;
+    Ok(AllocatedPacket {
+        prepared,
+        pages,
+        outline,
+    })
 }
 
-#[must_use]
 fn emit_packet(
     pdf: &mut Pdf,
     allocated: AllocatedPacket<'_>,
     tree_id: Ref,
     output_colours: OutputColours,
-) -> DocumentWrite {
+) -> Result<DocumentWrite, Error> {
     let AllocatedPacket {
         prepared,
         pages: page_ids,
+        ..
     } = allocated;
     let PreparedPacket {
         packet,
         fonts,
         image_ids,
+        mask_ids,
         omitted_links,
+        omitted_bookmarks,
         grayscale_notice,
     } = prepared;
     let DocumentDisplay {
@@ -940,11 +546,16 @@ fn emit_packet(
         assets,
     } = packet;
     let assets = assets.as_assets();
-    write_fonts(pdf, &fonts.base);
-    write_embedded_fonts(pdf, &fonts.embedded);
-    for (asset, id, _) in &image_ids {
+    write_fonts(pdf, fonts.base());
+    write_embedded_fonts(pdf, fonts.embedded());
+    fonts.reader().write(pdf);
+    for (asset, id, ..) in &image_ids {
         if let Some(image) = assets.get(crate::contracts::AssetId::from_index(*asset)) {
-            write_image_xobject(pdf, *id, image);
+            let mask = mask_ids
+                .iter()
+                .find(|(masked, _)| masked == asset)
+                .map(|(_, mask)| *mask);
+            write_image_xobject(pdf, *id, mask, image);
         }
     }
     let mut undrawable = 0_usize;
@@ -955,8 +566,9 @@ fn emit_packet(
     let mut unrepresentable = 0_usize;
     let mut first_unrepresentable: Option<char> = None;
 
+    let page_refs: Vec<Ref> = page_ids.iter().map(|(page_id, _, _)| *page_id).collect();
     for (page, (page_id, content_id, annotation_ids)) in list.pages.into_iter().zip(page_ids) {
-        let on_this_page: Vec<&(usize, Ref, Vec<u8>)> = image_ids
+        let on_this_page: Vec<&NamedImage> = image_ids
             .iter()
             .filter(|(asset, ..)| {
                 page.items.iter().any(|item| {
@@ -980,19 +592,18 @@ fn emit_packet(
 
                 annotations: annotation_ids.clone(),
             },
-            &fonts.base,
-            &fonts.embedded,
+            &fonts,
             &on_this_page,
         );
 
         for (link, annotation_id) in page.links.iter().zip(annotation_ids) {
-            write_link_annotation(pdf, annotation_id, link);
+            write_link_annotation(pdf, annotation_id, link, &page_refs)?;
         }
 
         let ink = page_content(
             page.items,
             &on_this_page,
-            &fonts.embedded,
+            &fonts,
             (width, height),
             output_colours,
         );
@@ -1007,26 +618,26 @@ fn emit_packet(
 
     let mut warnings = finish_warnings(
         omitted_links,
+        omitted_bookmarks,
         undrawable,
-        fonts.unembedded,
+        fonts.unembedded(),
         unrepresentable,
         first_unrepresentable,
     );
 
     warnings.extend(grayscale_notice);
 
-    DocumentWrite {
+    Ok(DocumentWrite {
         occurrence,
         warnings,
-    }
+    })
 }
 
-#[must_use]
 pub(crate) fn write_documents(
     documents: DocumentDisplays<'_>,
     title: Option<&str>,
     output_policy: OutputPolicy,
-) -> JoinedWritten {
+) -> Result<JoinedWritten, Error> {
     let mut names = if documents.rest.is_empty() {
         EmbeddedNames::Singleton
     } else {
@@ -1034,6 +645,8 @@ pub(crate) fn write_documents(
     };
     let mut links =
         crate::contracts::Allowance::<crate::contracts::PdfLinks>::new(MAX_LINK_ANNOTATIONS);
+    let mut bookmarks =
+        crate::contracts::Allowance::<crate::contracts::PdfBookmarks>::new(MAX_BOOKMARK_ITEMS);
     let mut subsets = crate::contracts::Allowance::<crate::contracts::SubsetBytes>::new(
         MAX_SUBSET_BYTES_PER_DOCUMENT,
     );
@@ -1047,6 +660,7 @@ pub(crate) fn write_documents(
                 packet,
                 &mut alloc,
                 &mut links,
+                &mut bookmarks,
                 &mut subsets,
                 &mut names,
                 output_policy,
@@ -1054,12 +668,24 @@ pub(crate) fn write_documents(
         })
         .collect();
     let info_id = alloc.bump();
-    let allocated: Vec<_> = prepared
+    let mut allocated: Vec<AllocatedPacket<'_>> = prepared
         .into_iter()
         .map(|packet| allocate_packet(packet, &mut alloc))
+        .collect::<Result<_, Error>>()?;
+
+    let outline_roots: Vec<OutlineNode> = allocated
+        .iter_mut()
+        .flat_map(|packet| std::mem::take(&mut packet.outline))
         .collect();
+    let outline_id = (!outline_roots.is_empty()).then(|| alloc.bump());
     let mut pdf = Pdf::new();
-    pdf.catalog(catalog_id).pages(tree_id);
+    {
+        let mut catalog = pdf.catalog(catalog_id);
+        catalog.pages(tree_id);
+        if let Some(outline) = outline_id {
+            catalog.outlines(outline);
+        }
+    }
     let mut tree = pdf.pages(tree_id);
     tree.kids(
         allocated
@@ -1076,12 +702,15 @@ pub(crate) fn write_documents(
     let documents = allocated
         .into_iter()
         .map(|packet| emit_packet(&mut pdf, packet, tree_id, output_policy.colours))
-        .collect();
+        .collect::<Result<Vec<_>, Error>>()?;
+    if let Some(outline) = outline_id {
+        write_outline(&mut pdf, outline, &outline_roots)?;
+    }
     write_document_info(&mut pdf, info_id, title);
-    JoinedWritten {
+    Ok(JoinedWritten {
         pdf: PdfBytes::new(pdf.finish()),
         documents,
-    }
+    })
 }
 
 fn page_count(count: usize) -> i32 {

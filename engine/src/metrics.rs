@@ -387,9 +387,11 @@ pub(crate) fn family_named(name: &str) -> Option<crate::contracts::FontFamily> {
     use crate::contracts::FontFamily;
     let _ = ADOBE_AFM_NOTICE;
     match name {
-        "times" | "times new roman" | "serif" => Some(FontFamily::Times),
-        "helvetica" | "arial" | "sans-serif" => Some(FontFamily::Helvetica),
-        "courier" | "courier new" | "monospace" => Some(FontFamily::Courier),
+        "times" | "times new roman" | "serif" | "ui-serif" => Some(FontFamily::Times),
+        "helvetica" | "arial" | "sans-serif" | "system-ui" | "ui-sans-serif" | "ui-rounded" => {
+            Some(FontFamily::Helvetica)
+        }
+        "courier" | "courier new" | "monospace" | "ui-monospace" => Some(FontFamily::Courier),
         _ => None,
     }
 }

@@ -4,20 +4,66 @@ use crate::contracts::{
 };
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BoxMarker {
+    pub(crate) content: MarkerContent,
+
+    pub(crate) placement: crate::contracts::ListPosition,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MarkerContent {
+    Glyph(MarkerGlyph),
+    Pending {
+        request: crate::contracts::ImageRequest,
+
+        base: Option<std::path::PathBuf>,
+
+        fallback: Option<MarkerGlyph>,
+    },
+    Placed(PlacedImage),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct MarkerGlyph {
+    pub(crate) text: String,
+    pub(crate) authored_face: Option<crate::font::AuthoredFace>,
+    pub(crate) shape: Option<crate::contracts::MarkerShape>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct BoxNode {
     pub(crate) link: Option<super::super::LinkTarget>,
 
+    pub(crate) anchor: Option<crate::fragments::AnchorId>,
+
     pub content: InlineContent,
     pub font_size: FontSize,
     pub margin: Edges,
+
+    pub(crate) auto_margins: super::super::AutoMargins,
     pub padding: Edges,
 
     pub border: BorderEdges,
     pub line_height: Length,
 
+    pub(crate) column_count: Option<u32>,
+
+    pub(crate) column_width: Option<Length>,
+
+    pub(crate) column_gap: ColumnGapBox,
+
     pub width: Width,
     pub(crate) box_sizing: crate::contracts::BoxSizing,
+
+    pub(crate) declared_cell_height: Option<f32>,
+
+    pub(crate) column_span: crate::contracts::ColumnSpan,
+
+    pub(crate) declared_table_height: Option<f32>,
+    pub(crate) page_breaks: crate::contracts::PageBreaks,
+
+    pub(crate) marker: Option<BoxMarker>,
     pub display: Display,
     pub(crate) flex_container: BoxFlexContainer,
     pub(crate) flex_item: BoxFlexItem,
@@ -32,6 +78,14 @@ pub struct BoxNode {
 
     pub paints: bool,
     pub children: Vec<BoxNode>,
+
+    pub(crate) marks: crate::contracts::TextMarks,
+    pub(crate) white_space: crate::contracts::WhiteSpace,
+
+    pub(crate) min_width: Width,
+
+    pub(crate) max_width: Width,
+    pub(crate) table: crate::contracts::TableStyle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -40,7 +94,7 @@ pub(crate) struct BoxFlexContainer {
     pub(crate) justify: FlexJustify,
     pub(crate) align_items: FlexAlign,
     pub(crate) row_gap: Length,
-    pub(crate) column_gap: Length,
+    pub(crate) column_gap: ColumnGapBox,
 }
 
 impl Default for BoxFlexContainer {
@@ -50,7 +104,27 @@ impl Default for BoxFlexContainer {
             justify: FlexJustify::Start,
             align_items: FlexAlign::Stretch,
             row_gap: Length::ZERO,
-            column_gap: Length::ZERO,
+            column_gap: ColumnGapBox::ZERO,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ColumnGapBox {
+    Length(Length),
+
+    Percent(crate::contracts::GapFraction),
+}
+
+impl ColumnGapBox {
+    pub(crate) const ZERO: Self = Self::Length(Length::ZERO);
+
+    #[must_use]
+    pub(crate) fn resolve(self, content_width: f32) -> f32 {
+        match self {
+            Self::Length(length) => length.get(),
+
+            Self::Percent(fraction) => (fraction.get() * content_width).max(0.0),
         }
     }
 }
@@ -99,6 +173,8 @@ pub enum InlineContent {
     ForcedBreak,
 
     Replaced(Box<crate::contracts::ImageRequest>),
+
+    Vector(std::sync::Arc<crate::contracts::VectorGraphic>),
 
     Placed(PlacedImage),
 }

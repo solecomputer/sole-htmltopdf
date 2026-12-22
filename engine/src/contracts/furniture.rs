@@ -400,6 +400,11 @@ pub(crate) enum PlacedFurniture {
         height: Length,
         colour: Rgb,
     },
+
+    Wave {
+        ribbon: super::WaveRibbon,
+        colour: Rgb,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

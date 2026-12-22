@@ -18,6 +18,8 @@ pub(crate) fn push_link_region(
         || owner.face.ink_extent(owner.font_size.get()),
         |run| (run.selection_above, run.selection_below),
     );
+
+    let baseline = baseline - owner.marks.raise;
     let left = positioned.map_or(0.0, |run| run.selection_left);
     let right = positioned.map_or(width, |run| run.selection_right.max(width));
     let Some(next) = crate::contracts::FlowLink::new(

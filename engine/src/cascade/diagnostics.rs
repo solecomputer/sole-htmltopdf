@@ -18,8 +18,6 @@ pub(super) struct Diagnostics {
     pub(super) html_attributes: Sampled,
 
     pub(super) presentation: Sampled,
-
-    list_markers: usize,
 }
 
 pub(super) const UNIMPLEMENTED_ATTRIBUTES: &[&str] = &[
@@ -42,35 +40,20 @@ pub(super) const UNIMPLEMENTED_ATTRIBUTES: &[&str] = &[
 ];
 
 pub(super) const UNDRAWN_ELEMENTS: &[(&str, &str)] = &[
-    ("pre", "preserved white space"),
-    ("listing", "preserved white space"),
-    ("xmp", "preserved white space"),
-    ("plaintext", "preserved white space"),
     ("textarea", "a form control"),
-    ("s", "line-through"),
-    ("strike", "line-through"),
-    ("del", "line-through"),
-    ("u", "underline"),
-    ("ins", "underline"),
-    ("sup", "superscript"),
-    ("sub", "subscript"),
     ("q", "quotation marks"),
     ("input", "a form control"),
     ("select", "a form control"),
     ("button", "a form control"),
     ("progress", "a progress indicator"),
     ("meter", "a gauge"),
-    ("svg", "graphics"),
     ("math", "mathematics"),
     ("canvas", "graphics"),
     ("video", "video"),
     ("iframe", "embedded content"),
     ("object", "embedded content"),
     ("embed", "embedded content"),
-    ("center", "centred content"),
-    ("small", "smaller text"),
     ("big", "larger text"),
-    ("mark", "highlighted text"),
     ("fieldset", "a frame around a group"),
 ];
 
@@ -85,19 +68,17 @@ pub(super) fn undrawn_meaning(tag: &str, input_type: Option<&str>) -> Option<&'s
 }
 
 impl Diagnostics {
-    pub(super) fn record_list_item(&mut self, state: super::SpecifiedDisplay) {
-        match state {
-            super::SpecifiedDisplay::UnsupportedListItem => {
-                self.list_markers = self.list_markers.saturating_add(1);
-            }
-            super::SpecifiedDisplay::Hidden | super::SpecifiedDisplay::Visible => {}
-        }
-    }
-
     pub(super) fn absorb(&mut self, parsed: &css::Parsed) {
-        self.unsupported.merge(&parsed.unsupported);
-        self.malformed.merge(&parsed.malformed);
-        self.translated.merge(&parsed.translated);
+        let css::Parsed {
+            declarations: _,
+            names: _,
+            unsupported,
+            malformed,
+            translated,
+        } = parsed;
+        self.unsupported.merge(unsupported);
+        self.malformed.merge(malformed);
+        self.translated.merge(translated);
     }
 
     pub(super) fn into_warnings(self) -> Vec<Warning> {
@@ -167,11 +148,6 @@ impl Diagnostics {
             warnings.push(Warning::HtmlAttributesNotImplemented {
                 count: self.html_attributes.total,
                 examples: self.html_attributes.samples,
-            });
-        }
-        if self.list_markers != 0 {
-            warnings.push(Warning::ListMarkersNotImplemented {
-                count: self.list_markers,
             });
         }
         warnings

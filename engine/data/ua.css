@@ -28,8 +28,6 @@
 
 
 
-
-
 h1 { font-size: 24pt }
 h2 { font-size: 18pt }
 h3 { font-size: 14pt }
@@ -49,7 +47,7 @@ h6 { font-size: 8pt }
 h1, h2, h3, h4, h5, h6 { font-weight: bold }
 b, strong { font-weight: bold }
 i, em, cite, var, dfn, address { font-style: italic }
-code, kbd, samp, pre, tt { font-family: monospace }
+code, kbd, samp, pre, tt, listing, xmp, plaintext { font-family: monospace }
 
 
 
@@ -90,7 +88,7 @@ blockquote { margin: 1em 40pt }
 
 
 html, body, div, p, h1, h2, h3, h4, h5, h6,
-ul, ol, dl, dt, dd, blockquote, pre, hr,
+ul, ol, menu, dl, dt, dd, blockquote, pre, listing, xmp, plaintext, hr,
 form, fieldset,
 header, footer, section, article, aside, nav, main,
 figure, figcaption, address { display: block }
@@ -102,7 +100,71 @@ figure, figcaption, address { display: block }
 
 
 
+
+
 li { display: list-item }
+ul, ol, menu { margin: 1em 0; padding-left: 30pt }
+ul, menu { list-style-type: disc }
+ol { list-style-type: decimal }
+ul ul, ul ol, ol ul, ol ol { margin: 0 }
+
+
+
+
+
+
+
+
+ol[type="1"], li[type="1"] { list-style-type: decimal }
+ol[type="a" s], li[type="a" s] { list-style-type: lower-alpha }
+ol[type="A" s], li[type="A" s] { list-style-type: upper-alpha }
+ol[type="i" s], li[type="i" s] { list-style-type: lower-roman }
+ol[type="I" s], li[type="I" s] { list-style-type: upper-roman }
+ul[type="none" i], li[type="none" i] { list-style-type: none }
+ul[type="disc" i], li[type="disc" i] { list-style-type: disc }
+ul[type="circle" i], li[type="circle" i] { list-style-type: circle }
+ul[type="square" i], li[type="square" i] { list-style-type: square }
+
+
+
+
+
+
+
+u, ins { text-decoration: underline }
+s, strike, del { text-decoration: line-through }
+sub { vertical-align: sub; font-size: 0.83em }
+sup { vertical-align: super; font-size: 0.83em }
+
+
+
+
+
+
+
+mark { background-color: yellow; color: black }
+
+
+
+
+
+
+
+
+
+
+
+center { display: block; text-align: center }
+small { font-size: 0.83em }
+
+
+
+
+
+
+
+
+pre, listing, xmp, plaintext { white-space: pre-wrap; margin: 1em 0 }
 
 
 
@@ -121,7 +183,7 @@ li { display: list-item }
 
 
 
-table { display: table }
+table { display: table; border-spacing: 2px; border-collapse: separate }
 thead, tbody, tfoot { display: table-row-group }
 tr { display: table-row }
 td, th { display: table-cell }
@@ -144,8 +206,11 @@ th { font-weight: bold }
 
 
 
+
+
 caption { display: block }
-colgroup, col { display: none }
+colgroup { display: table-column-group }
+col { display: table-column }
 
 
 
@@ -165,4 +230,30 @@ colgroup, col { display: none }
 
 
 
-hr { border-top: 1px solid gray; margin: 0.5em 0 }
+
+
+
+
+
+hr { color: gray; border-top: 1px solid gray; margin: 0.5em 0 }
+
+
+
+
+
+
+
+
+
+
+@media print { h1, h2, h3, h4, h5, h6 { break-after: avoid } }
+
+
+
+
+
+
+
+
+
+@media print { html { orphans: 2; widows: 2 } }

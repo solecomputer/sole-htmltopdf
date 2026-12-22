@@ -25,8 +25,13 @@ pub(super) fn ordered_declarations<'a>(
     node: &std::rc::Rc<Node>,
     rules: &'a [css::Rule],
     inline: Option<&'a css::Parsed>,
+    hints: &'a [Declared],
 ) -> Vec<&'a Declared> {
     let mut candidates: Vec<(Tier, u32, usize, &Declared)> = Vec::new();
+
+    for declared in hints {
+        candidates.push((tier(css::Origin::Author, false), 0, 0, declared));
+    }
     for (position, rule) in rules.iter().enumerate() {
         let Some(specificity) = crate::selector::match_specificity(&rule.selectors, node) else {
             continue;

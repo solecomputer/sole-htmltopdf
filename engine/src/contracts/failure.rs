@@ -20,6 +20,8 @@ impl std::fmt::Display for Axis {
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("internal invariant broken: {context}")]
+    InvariantBroken { context: &'static str },
     #[error("in input #{occurrence} ({origin}): {inner}")]
     Document {
         occurrence: std::num::NonZeroUsize,

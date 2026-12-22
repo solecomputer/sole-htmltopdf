@@ -165,6 +165,12 @@ pub struct RenderOptions {
 
     pub external_links: ExternalLinks,
 
+    pub internal_links: InternalLinks,
+
+    pub bookmarks: BookmarkChoice,
+
+    pub bookmark_depth: BookmarkDepth,
+
     pub medium: super::Medium,
 
     pub images: super::Images,
@@ -189,6 +195,36 @@ pub struct RenderOptions {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExternalLinks {
+    #[default]
+    Enabled,
+
+    Disabled,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BookmarkChoice {
+    #[default]
+    Enabled,
+
+    Disabled,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BookmarkDepth {
+    One,
+    Two,
+    Three,
+    #[default]
+    Four,
+    Five,
+    Six,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InternalLinks {
     #[default]
     Enabled,
 
@@ -299,6 +335,9 @@ impl RenderOptions {
             colours: Colours::On,
             output_colours: OutputColours::Original,
             external_links: ExternalLinks::Enabled,
+            internal_links: InternalLinks::Enabled,
+            bookmarks: BookmarkChoice::default(),
+            bookmark_depth: BookmarkDepth::default(),
 
             medium: Medium::Default,
             images: Images::On,
@@ -417,6 +456,16 @@ impl RenderOptions {
                 || bottom_from_author
                 || left_from_author,
         )
+    }
+
+    pub(crate) fn caller_sets_margin(&self, edge: super::PageEdge) -> bool {
+        let requested = match edge {
+            super::PageEdge::Top => self.page.top,
+            super::PageEdge::Right => self.page.right,
+            super::PageEdge::Bottom => self.page.bottom,
+            super::PageEdge::Left => self.page.left,
+        };
+        matches!(requested, Requested::Caller(_))
     }
 
     fn orient(&self, mut geometry: PageGeometry) -> PageGeometry {

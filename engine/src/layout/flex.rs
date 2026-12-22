@@ -1,6 +1,6 @@
 use super::blocks::{Collapse, place};
 use super::contracts::{Decoration, OwnBorder, Sink};
-use super::tables::Intrinsic;
+use super::intrinsic_width::{Intrinsic, is_flex_item};
 use crate::contracts::{
     BoxFlexBasis, BoxFlexContainer, BoxNode, Error, FlexAlign, FlexItemFlow, FlexJustify, FlowUnit,
     FlowUnits, Length, Spacing, Width,
@@ -129,10 +129,7 @@ pub(super) fn inline_width(node: &BoxNode, available: f32) -> Result<f32, Error>
     } else {
         match node.flex_container.direction {
             crate::contracts::FlexDirection::Row => {
-                let children = node.children.iter().filter(|child| {
-                !matches!(&child.content, crate::contracts::InlineContent::Text(text) if text.trim().is_empty())
-                    || !child.children.is_empty()
-            });
+                let children = node.children.iter().filter(|child| is_flex_item(child));
                 let mut count = 0_usize;
                 let bases = children
                     .map(|child| -> Result<f32, Error> {
@@ -142,7 +139,10 @@ pub(super) fn inline_width(node: &BoxNode, available: f32) -> Result<f32, Error>
                     .collect::<Result<Vec<_>, _>>()?
                     .into_iter()
                     .sum::<f32>();
-                bases + node.flex_container.column_gap.get() * count_as_f32(count.saturating_sub(1))
+
+                bases
+                    + node.flex_container.column_gap.resolve(available)
+                        * count_as_f32(count.saturating_sub(1))
             }
             crate::contracts::FlexDirection::Column => node
                 .children
@@ -164,7 +164,7 @@ pub(super) fn inline_width(node: &BoxNode, available: f32) -> Result<f32, Error>
 
 struct LaidItem {
     units: Vec<FlowUnit>,
-    decorations: Vec<Decoration>,
+    decorations: Vec<super::contracts::BoxPaint>,
     height: f32,
     align: FlexAlign,
     stretch: Option<StretchBox>,
@@ -192,11 +192,8 @@ pub(super) fn place_row(
     pending: &mut Collapse,
     sink: &mut Sink<'_>,
 ) -> Result<(), Error> {
-    children.retain(|child| {
-        !matches!(&child.content, crate::contracts::InlineContent::Text(text) if text.trim().is_empty())
-            || !child.children.is_empty()
-    });
-    let gap = container.column_gap.get();
+    children.retain(is_flex_item);
+    let gap = container.column_gap.resolve(available);
     let sizing: Vec<Sizing> = children
         .iter()
         .map(|child| sizing_of(child, available))
@@ -245,13 +242,18 @@ pub(super) fn place_row(
             units: &mut units,
             usable: sink.usable,
             sheet: sink.sheet,
+            measuring: sink.measuring,
             escaped: sink.escaped,
             overrun: sink.overrun,
             refitted: sink.refitted,
+            limited: sink.limited,
+            breaks: None,
             decorations: &mut decorations,
             ignored_borders: sink.ignored_borders,
+            unmeasured_baselines: sink.unmeasured_baselines,
             not_enclosing: sink.not_enclosing,
             trimmed_leading: sink.trimmed_leading,
+            columns: sink.columns,
         };
         place(
             child,
@@ -319,7 +321,9 @@ pub(super) fn place_row(
                 member.to_vec(),
                 sink.units,
             ) {
-                Ok(decoration) => sink.decorations.push(decoration),
+                Ok(decoration) => sink
+                    .decorations
+                    .push(super::contracts::BoxPaint::Border(decoration)),
                 Err(Error::DecorationExtentDisagreesWithMembers { .. }) => {
                     *sink.not_enclosing = sink.not_enclosing.saturating_add(1);
                 }
@@ -349,10 +353,7 @@ pub(super) fn place_column(
     pending: &mut Collapse,
     sink: &mut Sink<'_>,
 ) -> Result<(), Error> {
-    children.retain(|child| {
-        !matches!(&child.content, crate::contracts::InlineContent::Text(text) if text.trim().is_empty())
-            || !child.children.is_empty()
-    });
+    children.retain(is_flex_item);
     pending.flush_into(cursor);
     let count = children.len();
     for (index, mut child) in children.into_iter().enumerate() {
