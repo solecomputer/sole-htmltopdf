@@ -337,7 +337,7 @@ impl<'a> Walk<'a> {
         let is_table = style.display == crate::contracts::Display::Table;
         let table_admitted =
             is_table && self.policy.table_height == crate::contracts::TableHeightRules::Admitted;
-        let is_block = style.display == crate::contracts::Display::Block;
+        let is_block = style.outer_display() == crate::contracts::Display::Block;
 
         let picture_tag = matches!(node.tag(), Some("img" | "svg"));
         match style.height {

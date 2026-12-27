@@ -424,26 +424,6 @@ fn push_fragment_sides(
     Ok(())
 }
 
-#[must_use = "pagination failures must be handled"]
-pub(crate) fn paginate(
-    tree: FragmentTree,
-    progression: crate::contracts::Progression,
-    page_size: PageSize,
-    frames: ClassFrames,
-    warnings: &mut Vec<Warning>,
-) -> Result<Pages, Error> {
-    let mut allowance =
-        crate::contracts::Allowance::<crate::contracts::JobPages>::new(crate::contracts::MAX_PAGES);
-    paginate_budgeted(
-        tree,
-        progression,
-        page_size,
-        frames,
-        warnings,
-        &mut allowance,
-    )
-}
-
 #[must_use = "a shared page limit must be handled"]
 pub(crate) fn paginate_budgeted(
     tree: FragmentTree,

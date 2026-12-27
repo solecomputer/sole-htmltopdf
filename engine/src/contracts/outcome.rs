@@ -167,6 +167,13 @@ pub enum Warning {
     BorderOnInlineBox { count: usize },
 
     #[error(
+        "Block layout inside inline content was flattened. Box spacing, sizing, backgrounds, \
+         borders, outlines, shadows and list markers may be lost. Text may lose contrast. \
+         Use a block wrapper to keep the layout"
+    )]
+    FlattenedBlock,
+
+    #[error(
         "{count} bordered box(es) have content on one page but a border box \
          that leaves it; their borders were not drawn. Shrinking a border box \
          to its page is not implemented"

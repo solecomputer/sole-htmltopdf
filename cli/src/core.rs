@@ -6,7 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sole_htmltopdf::{InputRef, PageSize, RenderOptions};
 
-use crate::contracts::{Destination, Error, Invocation, Notice, Orientation, Request, Source};
+use crate::contracts::{
+    Destination, Error, Invocation, LocalGrant, Notice, Orientation, Request, Source,
+};
 use crate::destination;
 use crate::flags;
 use crate::host::{FileIdentity, LocalFiles, NativeHost};
@@ -81,8 +83,9 @@ External-link controls use the final --enable-external-links or
 --disable-external-links choice in both modes. Enable permits only supported
 absolute HTTP(S)/mailto body URI annotations. Disable omits those annotations
 while retaining visible content, layout and encountered link-validation diagnostics;
-strict can still refuse them. Internal, relative and furniture links remain
-unavailable. Quiet hides the final translation; overridden choices have no notice.
+strict can still refuse them. Relative links to other documents and links in
+headers or footers remain unavailable.
+Quiet hides the final translation; overridden choices have no notice.
 The emulation bundle's missing DPI/table members still report independently.
 
 Ours, not wkhtmltopdf's:
@@ -91,7 +94,7 @@ Ours, not wkhtmltopdf's:
              not drawn, band ink not drawn) with exit 2 before writing
              output. For CI.
   --stylesheet <path>   add author CSS; repeatable, in occurrence order.
-  --asset-root <dir>    confine document resources; base for stdin resources.
+  --asset-root <dir>    grant access within this directory and use it as the base for stdin.
 
 With multiple inputs, --strict also refuses CLI header/footer diagnostics.
 Single-input CLI header/footer desugaring notices are printed but are not
@@ -101,8 +104,13 @@ The multi-input work does not migrate that older notice-collection path.
 Lengths take a unit: 10mm, 1cm, 1in, 72pt, 96px. A bare number means
 millimetres, as wkhtmltopdf does. A px is 1/96in, so 96px is 72pt.
 
-Local file access is DENIED by default: a document cannot read from disk
-unless --enable-local-file-access is given.
+Local file access is DENIED by default for document resources.
+--enable-local-file-access permits reads within each input file's directory.
+Without a root, the last local access switch wins.
+--asset-root grants access only inside the named directory regardless of order.
+--enable-local-file-access cannot widen this grant. --disable-local-file-access
+does not revoke it. To deny document reads from disk, omit --asset-root
+and leave local file access disabled.
 ";
 
 fn extended_help() -> String {
@@ -214,7 +222,7 @@ fn execute<I: IntoIterator<Item = std::ffi::OsString>>(arguments: I) -> Result<(
     let host = NativeHost::new(
         source_directory(&invocation),
         asset_root.clone(),
-        if invocation.allow_local_files {
+        if matches!(invocation.local_grant, LocalGrant::SourceDirectory) {
             LocalFiles::Allowed
         } else {
             LocalFiles::Denied
@@ -580,7 +588,7 @@ fn source_directory(invocation: &Invocation) -> Option<PathBuf> {
 }
 
 fn canonical_asset_root(invocation: &Invocation) -> Result<Option<PathBuf>, Error> {
-    let Some(root) = &invocation.asset_root else {
+    let LocalGrant::AssetRoot(root) = &invocation.local_grant else {
         return Ok(None);
     };
     let shown = root.display().to_string();

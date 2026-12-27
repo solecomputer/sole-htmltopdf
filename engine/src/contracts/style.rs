@@ -575,6 +575,14 @@ pub enum TextAlign {
 }
 
 impl ComputedStyle {
+    #[must_use]
+    pub(crate) const fn outer_display(&self) -> Display {
+        match (self.display, self.flex_container.wrap) {
+            (Display::Flex, super::FlexWrap::Grid(_)) => Display::Block,
+            (display, _) => display,
+        }
+    }
+
     pub(crate) const fn set_margin_side(
         &mut self,
         edge: crate::contracts::PageEdge,

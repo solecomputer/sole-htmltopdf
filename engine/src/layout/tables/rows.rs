@@ -108,6 +108,7 @@ pub(crate) fn place_row(
             usable: sink.usable,
             decorations: &mut inner,
             ignored_borders: sink.ignored_borders,
+            flattened: sink.flattened,
             unmeasured_baselines: sink.unmeasured_baselines,
             not_enclosing: sink.not_enclosing,
 

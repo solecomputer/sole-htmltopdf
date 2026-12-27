@@ -9,6 +9,7 @@ pub(crate) struct ScratchTallies {
     limited: crate::contracts::ShortestLimits,
     decorations: Vec<crate::layout::BoxPaint>,
     ignored_borders: usize,
+    flattened: bool,
     columns: ColumnLosses,
     unmeasured_baselines: usize,
     not_enclosing: usize,
@@ -33,6 +34,7 @@ impl ScratchTallies {
             breaks: None,
             decorations: &mut self.decorations,
             ignored_borders: &mut self.ignored_borders,
+            flattened: &mut self.flattened,
             columns: &mut self.columns,
             unmeasured_baselines: &mut self.unmeasured_baselines,
             not_enclosing: &mut self.not_enclosing,
@@ -63,6 +65,8 @@ pub(crate) struct Sink<'a> {
     pub(crate) decorations: &'a mut Vec<BoxPaint>,
 
     pub(crate) ignored_borders: &'a mut usize,
+
+    pub(crate) flattened: &'a mut bool,
 
     pub(crate) columns: &'a mut ColumnLosses,
 

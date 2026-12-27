@@ -660,6 +660,9 @@ fn place_subdocument(
         crate::contracts::Edges::uniform(crate::contracts::Length::from_finite(0.0)),
     )?;
     let column = crate::layout::flow(tree, band_measure, band_measure, usable)?;
+    if column.flattened {
+        push_once(warnings, crate::contracts::Warning::FlattenedBlock);
+    }
 
     let (ink_top, ink_bottom) = vertical_ink(column.units.fragments());
     let mut widest = 0.0_f32;

@@ -20,6 +20,7 @@ pub(crate) fn flow(
     let mut pending = Collapse::default();
     let mut decorations = Vec::new();
     let mut ignored_borders = 0_usize;
+    let mut flattened = false;
     let mut unmeasured_baselines = 0_usize;
     let mut not_enclosing = 0_usize;
     let mut trimmed_leading = (0_usize, 0.0_f32);
@@ -40,6 +41,7 @@ pub(crate) fn flow(
         usable,
         decorations: &mut decorations,
         ignored_borders: &mut ignored_borders,
+        flattened: &mut flattened,
         unmeasured_baselines: &mut unmeasured_baselines,
         not_enclosing: &mut not_enclosing,
         trimmed_leading: &mut trimmed_leading,
@@ -81,6 +83,7 @@ pub(crate) fn flow(
         canvas,
         decorations,
         borders_on_rows: ignored_borders,
+        flattened,
         columns,
         unmeasured_baselines,
         borders_not_enclosing: not_enclosing,
@@ -692,7 +695,8 @@ pub(super) fn place(
         Some(&super::rounding::RoundingAsk {
             spec: radius_spec,
             font_size: node_style.font_size,
-            plain: matches!(node_display, Display::Block)
+            plain: (matches!(node_display, Display::Block)
+                || matches!(flex_container.wrap, crate::contracts::FlexWrap::Grid(_)))
                 && !is_picture
                 && !laid_as_columns
                 && asks,
@@ -774,7 +778,7 @@ pub(super) fn place_children(
                 }
                 inline.push(InlinePiece::Break);
             }
-            Display::Inline => gather(child, inline),
+            Display::Inline => gather(child, inline, sink.flattened),
             Display::InlineFlex => inline.push(InlinePiece::Flex(Box::new(child))),
             Display::InlineBlock => inline.push(InlinePiece::InlineBlock(Box::new(child))),
 

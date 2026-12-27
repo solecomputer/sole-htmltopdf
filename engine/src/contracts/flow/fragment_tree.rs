@@ -10,6 +10,8 @@ pub struct FragmentTree {
 
     pub(crate) borders_on_rows: usize,
 
+    pub(crate) flattened: bool,
+
     pub(crate) columns: crate::layout::ColumnLosses,
 
     pub(crate) unmeasured_baselines: usize,

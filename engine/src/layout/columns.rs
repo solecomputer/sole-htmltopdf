@@ -310,6 +310,7 @@ fn lay_canonical(
             breaks: None,
             decorations: &mut decorations,
             ignored_borders: sink.ignored_borders,
+            flattened: sink.flattened,
             unmeasured_baselines: sink.unmeasured_baselines,
             not_enclosing: sink.not_enclosing,
             trimmed_leading: sink.trimmed_leading,

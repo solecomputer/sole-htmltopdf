@@ -9,6 +9,8 @@ use crate::layout::blocks::Collapse;
 use super::atoms::{LaidAtom, lay_atom};
 use super::contracts::{BoxStyle, InlinePiece, LineContext, Piece, Run, Token, assemble};
 
+const WORD_ROUNDOFF: f32 = 0.01;
+
 impl Run {
     pub(super) fn picture_lift(&self, height: f32) -> f32 {
         let centred = self.marks.middle.map_or(0.0, |above| above - height / 2.0);
@@ -73,7 +75,7 @@ impl Run {
     }
 }
 
-pub(crate) fn gather(node: BoxNode, out: &mut Vec<InlinePiece>) {
+pub(crate) fn gather(node: BoxNode, out: &mut Vec<InlinePiece>, flattened: &mut bool) {
     if node.display == crate::contracts::Display::InlineFlex {
         out.push(InlinePiece::Flex(Box::new(node)));
         return;
@@ -81,6 +83,10 @@ pub(crate) fn gather(node: BoxNode, out: &mut Vec<InlinePiece>) {
     if node.display == crate::contracts::Display::InlineBlock {
         out.push(InlinePiece::InlineBlock(Box::new(node)));
         return;
+    }
+
+    if node.display != crate::contracts::Display::Inline {
+        *flattened = true;
     }
 
     if let Some(anchor) = node.anchor {
@@ -151,7 +157,7 @@ pub(crate) fn gather(node: BoxNode, out: &mut Vec<InlinePiece>) {
         InlineContent::Empty => {}
     }
     for child in children {
-        gather(child, out);
+        gather(child, out, flattened);
     }
 }
 
@@ -388,7 +394,9 @@ fn emit_mixed_pieces(
                     let space = part == 0 && (whitespace_pending || position > 0);
 
                     let split = style.is_some_and(|run| {
-                        run.needs_split(LineContext::Mixed, available, || run.width_of(word))
+                        run.needs_split(LineContext::Mixed, available + WORD_ROUNDOFF, || {
+                            run.width_of(word)
+                        })
                     });
                     let mut emit = |piece: &str, first: bool| {
                         let item = MixedItem::Word {
@@ -542,7 +550,18 @@ fn push_mixed(
             ..
         }
     );
-    if !line.is_empty() && (fresh || *line_width + addition > available) {
+    let slack = if matches!(
+        item,
+        MixedItem::Word {
+            boundary: WordBoundary::Continuation,
+            ..
+        }
+    ) {
+        WORD_ROUNDOFF
+    } else {
+        0.0
+    };
+    if !line.is_empty() && (fresh || *line_width + addition > available + slack) {
         place_mixed_line(
             std::mem::take(line),
             *line_width,
@@ -804,7 +823,11 @@ fn emit_lines(
         let addition = width_of(token);
         let after = tokens.get(position + 1..).unwrap_or_default();
 
-        let slack = if token.space_before { 0.0 } else { 0.01 };
+        let slack = if token.space_before {
+            0.0
+        } else {
+            WORD_ROUNDOFF
+        };
         if !line.is_empty()
             && (token.fresh_line
                 || (!token.keep

@@ -311,11 +311,10 @@ impl<H: RenderHost, B: BodyPreparation> JobRunner<'_, H, B> {
                     &mut body_warnings,
                 )
                 .map_err(|error| document_error(input, occurrence, error))?;
-            let pages = crate::paginate::paginate_budgeted(
+            let pages = crate::contracts::paginate_body(
                 prepared.fragments,
                 prepared.furniture.progression(),
-                prepared.intent.layout_page,
-                prepared.intent.frames,
+                &prepared.intent,
                 &mut body_warnings,
                 &mut budget.pages,
             )

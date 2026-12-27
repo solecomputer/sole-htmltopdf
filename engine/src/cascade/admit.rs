@@ -48,7 +48,7 @@ impl Walk<'_> {
             return;
         }
         if tag == Some("svg")
-            && style.display != crate::contracts::Display::Block
+            && style.outer_display() != crate::contracts::Display::Block
             && style.height != Width::Auto
         {
             self.diagnostics.unsupported.record("height");
@@ -61,7 +61,7 @@ impl Walk<'_> {
                 .record("max-height on an element that is not a picture");
             style.max_height = Width::Auto;
         }
-        if style.display != crate::contracts::Display::Block {
+        if style.outer_display() != crate::contracts::Display::Block {
             if style.min_height != Width::Auto {
                 if !zero(style.min_height) {
                     self.diagnostics
@@ -144,7 +144,7 @@ impl Walk<'_> {
             }
             return;
         }
-        let block_here = block_in_flow(style.display, parent);
+        let block_here = block_in_flow(style.outer_display(), parent);
         let admitted = self.policy.box_widths == BoxWidthRules::Admitted && block_here;
         if admitted {
             return;
@@ -182,7 +182,7 @@ impl Walk<'_> {
         let placed_as = if style.display == crate::contracts::Display::Table {
             crate::contracts::Display::Block
         } else {
-            style.display
+            style.outer_display()
         };
         let block = block_in_flow(placed_as, parent) && !is_picture;
         for edge in [

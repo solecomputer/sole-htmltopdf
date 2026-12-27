@@ -9,7 +9,7 @@ pub(crate) const USER_STYLESHEET_TRANSLATION: &str = "uses at most one local UTF
      or band styling; selected local CSS is required and shares the caller-input byte ceiling; \
      existing input/output safety refusals still apply";
 
-pub(crate) const EXTERNAL_LINKS_ENABLE: &str = "emits only supported absolute HTTP(S)/mailto body URI annotations; relative and furniture links remain unavailable; same-document links follow the internal-link switches; validation diagnostics continue";
+pub(crate) const EXTERNAL_LINKS_ENABLE: &str = "emits only supported absolute HTTP(S)/mailto body URI annotations; relative links to other documents and furniture links remain unavailable; same-document links follow the internal-link switches; validation diagnostics continue";
 pub(crate) const INTERNAL_LINKS_ENABLE: &str = "resolves same-document fragment links to PDF destinations inside the output; a link whose target cannot be reached is counted in the links-not-created warning";
 pub(crate) const INTERNAL_LINKS_DISABLE: &str = "omits same-document links and counts nothing for them; visible content and layout are unchanged";
 pub(crate) const EXTERNAL_LINKS_DISABLE: &str = "omits URI annotations while retaining content, layout and link validation diagnostics; strict can still refuse those diagnostics";
@@ -116,6 +116,13 @@ pub(crate) enum Orientation {
     Landscape,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LocalGrant {
+    Denied,
+    SourceDirectory,
+    AssetRoot(PathBuf),
+}
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "one field per command-line switch; grouping would invent categories the grammar does not have"
@@ -128,11 +135,9 @@ pub(crate) struct Invocation {
     pub(crate) destination: Destination,
 
     pub(crate) protected_inputs: Vec<PathBuf>,
-
-    pub(crate) allow_local_files: bool,
+    pub(crate) local_grant: LocalGrant,
     pub(crate) stylesheets: Vec<PathBuf>,
     pub(crate) user_stylesheet: Option<PathBuf>,
-    pub(crate) asset_root: Option<PathBuf>,
 
     pub(crate) page_size: Option<String>,
 

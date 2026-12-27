@@ -222,7 +222,12 @@ pub(super) fn place_row(
             while !cards.as_slice().is_empty() {
                 let row: Vec<_> = cards.by_ref().take(columns).collect();
                 pending.flush_into(cursor);
-                if grid_row_fits(&row, width, container, band, left, available, sink)? {
+                let fits = grid_row_fits(&row, width, container, band, left, available, sink)?;
+                let broken = !fits
+                    && row
+                        .last()
+                        .is_some_and(|card| forced(card.page_breaks.after));
+                if fits {
                     place_line(
                         LineSizing::Equal(width),
                         row,
@@ -237,7 +242,7 @@ pub(super) fn place_row(
                 } else {
                     place_column(row, container, left, available, cursor, pending, sink)?;
                 }
-                if !cards.as_slice().is_empty() {
+                if !broken && !cards.as_slice().is_empty() {
                     *cursor += container.row_gap.get();
                 }
             }
@@ -310,7 +315,9 @@ fn track_width(count: std::num::NonZeroU16, available: f32, gap: f32) -> f32 {
 }
 
 fn contains_grid(node: &BoxNode) -> bool {
-    matches!(node.flex_container.wrap, FlexWrap::Grid(_)) || node.children.iter().any(contains_grid)
+    (matches!(node.flex_container.wrap, FlexWrap::Grid(_))
+        && node.flex_container.direction == crate::contracts::FlexDirection::Row)
+        || node.children.iter().any(contains_grid)
 }
 
 #[must_use = "stack a row that cannot be kept whole"]
@@ -419,14 +426,20 @@ fn place_line(
             + child.padding.left.get()
             + child.padding.right.get()
             + child.border.horizontal();
-        child.width = Width::Fixed(Spacing::points(match child.box_sizing {
-            crate::contracts::BoxSizing::ContentBox => (*width - horizontal).max(0.0),
-            crate::contracts::BoxSizing::BorderBox => {
-                (*width - child.margin.left.get() - child.margin.right.get()).max(0.0)
-            }
-        }));
         let align = child.flex_item.align_self.unwrap_or(container.align_items);
-        let stretch = (align == FlexAlign::Stretch
+        let table = matches!(sizing, LineSizing::Equal(_))
+            && child.display == crate::contracts::Display::Table;
+
+        if !table || child.width == Width::Auto {
+            child.width = Width::Fixed(Spacing::points(match child.box_sizing {
+                crate::contracts::BoxSizing::ContentBox => (*width - horizontal).max(0.0),
+                crate::contracts::BoxSizing::BorderBox => {
+                    (*width - child.margin.left.get() - child.margin.right.get()).max(0.0)
+                }
+            }));
+        }
+        let stretch = (!table
+            && align == FlexAlign::Stretch
             && (child.paints
                 || child.border.any()
                 || child.outline.is_some()
@@ -473,12 +486,14 @@ fn place_line(
             breaks: None,
             decorations: &mut decorations,
             ignored_borders: sink.ignored_borders,
+            flattened: sink.flattened,
             unmeasured_baselines: sink.unmeasured_baselines,
             not_enclosing: sink.not_enclosing,
             trimmed_leading: sink.trimmed_leading,
             columns: sink.columns,
         };
-        place(
+        place_item(
+            table,
             child,
             crate::contracts::UsableWidth::span(left + *start, *width)?,
             &mut local_cursor,
@@ -629,7 +644,13 @@ pub(super) fn place_column(
     pending.flush_into(cursor);
     let count = children.len();
     for (index, mut child) in children.into_iter().enumerate() {
-        let align = child.flex_item.align_self.unwrap_or(container.align_items);
+        let grid = matches!(container.wrap, FlexWrap::Grid(_));
+
+        let align = if grid {
+            FlexAlign::Stretch
+        } else {
+            child.flex_item.align_self.unwrap_or(container.align_items)
+        };
         let outer_width = cross_width(&child, available, align)?;
         let start = match align {
             FlexAlign::Stretch | FlexAlign::Start => 0.0,
@@ -649,7 +670,12 @@ pub(super) fn place_column(
             }
         }));
         let mut fresh = Collapse::default();
-        place(
+        let breaks = child.page_breaks;
+        if grid {
+            sink.request_break(breaks.before, cursor, pending);
+        }
+        place_item(
+            grid && child.display == crate::contracts::Display::Table,
             child,
             crate::contracts::UsableWidth::span(left + start, outer_width)?,
             cursor,
@@ -658,11 +684,35 @@ pub(super) fn place_column(
             OwnBorder::Emit,
         )?;
         fresh.flush_into(cursor);
-        if index + 1 < count {
+        if grid {
+            sink.request_break(breaks.after, cursor, pending);
+        }
+        if index + 1 < count && !(grid && forced(breaks.after)) {
             *cursor += container.row_gap.get();
         }
     }
     Ok(())
+}
+
+fn forced(kind: crate::contracts::PageBreak) -> bool {
+    use crate::contracts::PageBreak;
+    matches!(kind, PageBreak::Page | PageBreak::Sided(_))
+}
+
+fn place_item(
+    table: bool,
+    child: BoxNode,
+    outer: crate::contracts::UsableWidth,
+    cursor: &mut f32,
+    pending: &mut Collapse,
+    sink: &mut Sink<'_>,
+    own: OwnBorder,
+) -> Result<(), Error> {
+    if table {
+        super::tables::place_table(child, outer.left(), outer.extent(), cursor, pending, sink)
+    } else {
+        place(child, outer, cursor, pending, sink, own)
+    }
 }
 
 fn sizing_of(child: &BoxNode, available: f32) -> Result<Sizing, Error> {

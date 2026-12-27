@@ -138,7 +138,8 @@ impl SpecifiedDisplay {
             container.wrap = FlexWrap::Grid(count);
         } else {
             container.direction = FlexDirection::Column;
-            container.wrap = FlexWrap::Nowrap;
+
+            container.wrap = FlexWrap::Grid(GridTracks::Fixed(std::num::NonZeroU16::MIN));
         }
     }
 

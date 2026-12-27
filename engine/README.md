@@ -9,12 +9,12 @@ input, resources, and output in your own host. Modern rendering is the default;
 select `RenderMode::Wkhtmltopdf0126(Bundle::wkhtmltopdf_0_12_6())` for the
 compatibility profile.
 
-This README describes version 0.0.4. The additive `render_documents` route was
-introduced after 0.0.1; the dependency example below targets 0.0.4.
+This README describes version 0.0.5. The additive `render_documents` route was
+introduced after 0.0.1; the dependency example below targets 0.0.5.
 
 ```toml
 [dependencies]
-sole-htmltopdf-engine = "0.0.4"
+sole-htmltopdf-engine = "0.0.5"
 ```
 
 ```rust

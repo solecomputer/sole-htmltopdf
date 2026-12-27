@@ -120,3 +120,5 @@ pub(crate) use crate::paginate::MAX_PAGES;
 pub(crate) use crate::pdf::{
     DocumentAssets, DocumentDisplay, DocumentDisplays, JoinedWritten, write_documents,
 };
+
+pub(crate) use crate::rendering::paginate_body;

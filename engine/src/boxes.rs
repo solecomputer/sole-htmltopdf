@@ -604,7 +604,7 @@ fn block_minimum_height(
     style: &crate::contracts::ComputedStyle,
     font_size: crate::contracts::FontSize,
 ) -> Result<f32, crate::contracts::Error> {
-    if style.display != crate::contracts::Display::Block {
+    if style.outer_display() != crate::contracts::Display::Block {
         return Ok(0.0);
     }
     let points = |width: crate::contracts::Width| match width {

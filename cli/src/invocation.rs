@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::contracts::{
     Destination, EXTERNAL_LINKS_DISABLE, EXTERNAL_LINKS_ENABLE, EndpointSelection, Error,
     ExternalLinkSelection, INTERNAL_LINKS_DISABLE, INTERNAL_LINKS_ENABLE, InternalLinkSelection,
-    Invocation, Margins, Notice, OUTLINE_DEPTH_CLAMP, Orientation, Request, STREAM,
+    Invocation, LocalGrant, Margins, Notice, OUTLINE_DEPTH_CLAMP, Orientation, Request, STREAM,
     USER_STYLESHEET_TRANSLATION, UserStylesheetForm, UserStylesheetSelection, parse_dpi,
     parse_orientation, parse_outline_depth, points, unit,
 };
@@ -165,21 +165,16 @@ fn finish(
             None
         }
     };
-    if settings.asset_root.is_some() && settings.allow_local_files {
-        notices.push(Notice::Translated {
-            flag: "--enable-local-file-access",
-            difference: "--asset-root is the sole document confinement grant, so broad local access adds nothing",
-        });
-    }
+    let (local_grant, notice) = settings.local_access.resolve(settings.asset_root);
+    notices.extend(notice);
     Ok(Request::Render(
         Box::new(Invocation {
             sources,
             destination,
             protected_inputs,
-            allow_local_files: settings.allow_local_files,
+            local_grant,
             stylesheets: settings.stylesheets,
             user_stylesheet,
-            asset_root: settings.asset_root,
             page_size: settings.page_size,
             orientation: settings.orientation,
             page_width: settings.page_width,
@@ -298,6 +293,49 @@ fn take_values(
     Ok(values)
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+enum LocalAccess {
+    #[default]
+    Absent,
+    Enabled,
+    Disabled,
+}
+
+impl LocalAccess {
+    #[must_use]
+    fn resolve(self, root: Option<PathBuf>) -> (LocalGrant, Option<Notice>) {
+        let disable = |difference| {
+            Some(Notice::Translated {
+                flag: "--disable-local-file-access",
+                difference,
+            })
+        };
+        match (root, self) {
+            (Some(path), choice) => {
+                let notice = match choice {
+                    Self::Absent => None,
+                    Self::Enabled => Some(Notice::Translated {
+                        flag: "--enable-local-file-access",
+                        difference: "--asset-root is the sole document confinement grant, so broad local access adds nothing",
+                    }),
+                    Self::Disabled => disable(
+                        "--asset-root still permits document resource reads inside its directory. Omit --asset-root to deny those reads",
+                    ),
+                };
+                (LocalGrant::AssetRoot(path), notice)
+            }
+            (None, Self::Absent) => (LocalGrant::Denied, None),
+            (None, Self::Enabled) => (LocalGrant::SourceDirectory, None),
+            (None, Self::Disabled) => (
+                LocalGrant::Denied,
+                disable(
+                    "document resource reads from disk are disabled, which is also the default",
+                ),
+            ),
+        }
+    }
+}
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "one field per command-line switch; grouping would invent categories the grammar does not have"
@@ -305,7 +343,7 @@ fn take_values(
 #[derive(Debug, Default)]
 struct Settings {
     input_paths: Vec<PathBuf>,
-    allow_local_files: bool,
+    local_access: LocalAccess,
     stylesheets: Vec<PathBuf>,
     raw_user_stylesheet: Option<OsString>,
     asset_root: Option<PathBuf>,
@@ -474,8 +512,8 @@ fn apply(long: &'static str, values: &[OsString], settings: &mut Settings) -> Re
         "--title" => settings.title = Some(first()),
         "--quiet" => settings.quiet = true,
         "--strict" => settings.strict = true,
-        "--enable-local-file-access" => settings.allow_local_files = true,
-        "--disable-local-file-access" => settings.allow_local_files = false,
+        "--enable-local-file-access" => settings.local_access = LocalAccess::Enabled,
+        "--disable-local-file-access" => settings.local_access = LocalAccess::Disabled,
 
         "--print-media-type" => settings.medium = Some(sole_htmltopdf::Medium::Print),
         "--no-print-media-type" => settings.medium = Some(sole_htmltopdf::Medium::Screen),

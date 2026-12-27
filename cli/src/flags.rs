@@ -510,8 +510,8 @@ pub(crate) const FLAGS: &[Flag] = &[
         long: "--disable-local-file-access",
         short: None,
         value: Value::None,
-        disposition: Disposition::Translated(
-            "already the default: local file access is deny-by-default (deny-by-default policy)",
+        disposition: Disposition::FinalTranslation(
+            "restores the default denial without a root and does not revoke an explicit --asset-root grant",
         ),
     },
     Flag {

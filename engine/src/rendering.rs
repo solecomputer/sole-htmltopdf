@@ -9,6 +9,7 @@ use crate::{boxes, cascade, display, intent, layout, paginate, parse, pdf};
     clippy::too_many_lines,
     reason = "the public pipeline keeps stage ordering and resolved mode decisions visible at one entrance"
 )]
+#[must_use = "rendering failures must be handled"]
 pub fn render(
     inputs: &[InputRef],
 
@@ -52,7 +53,7 @@ pub fn render(
     let (styled, mut link_refusals) =
         cascade_body(dom, host, &options, medium, prepared.sheets, &mut warnings)?;
     let crate::contracts::PreparedLayout {
-        mut fragments,
+        fragments,
         fragment_sources,
         intent,
         furniture,
@@ -96,17 +97,14 @@ pub fn render(
 
     let document_facts = document_facts(&options);
 
-    let escaped = std::mem::take(&mut fragments.escaped);
-    let overrun = std::mem::take(&mut fragments.overrun);
-    let mut pages = paginate::paginate(
+    let mut allowance = crate::contracts::Allowance::new(crate::contracts::MAX_PAGES);
+    let mut pages = paginate_body(
         fragments,
         furniture.progression(),
-        intent.layout_page,
-        intent.frames,
+        &intent,
         &mut warnings,
+        &mut allowance,
     )?;
-    let paper = shared_paper(&intent, &classes_in_use(&pages))?;
-    warn_if_boxes_left_the_sheet(&escaped, &overrun, paper, &intent, &mut warnings);
 
     let completed = crate::contracts::CompletedRanges::try_from_pages(std::iter::once(&pages))
         .ok_or(Error::InvalidPageSpan)?;
@@ -423,6 +421,9 @@ impl crate::contracts::BodyPreparation for BodyCompiler<'_> {
             paper_in_layout(&intent)?,
             intent.usable_height,
         )?;
+        if fragments.flattened {
+            warnings.push(crate::contracts::Warning::FlattenedBlock);
+        }
         warn_about_the_inline_axis(&fragments, warnings);
         Ok(crate::contracts::PreparedLayout {
             fragments,
@@ -688,6 +689,29 @@ fn shared_paper(
         intent.layout_margin.left.get() - least / scale,
         (intent.physical_page.width().get() - (most - least)) / scale,
     )
+}
+
+#[must_use = "pagination and sheet geometry failures must be handled"]
+pub(crate) fn paginate_body(
+    mut fragments: crate::contracts::FragmentTree,
+    progression: crate::contracts::Progression,
+    intent: &crate::contracts::RenderingIntent,
+    warnings: &mut Vec<Warning>,
+    allowance: &mut crate::contracts::Allowance<crate::contracts::JobPages>,
+) -> Result<crate::contracts::Pages, Error> {
+    let escaped = std::mem::take(&mut fragments.escaped);
+    let overrun = std::mem::take(&mut fragments.overrun);
+    let pages = paginate::paginate_budgeted(
+        fragments,
+        progression,
+        intent.layout_page,
+        intent.frames,
+        warnings,
+        allowance,
+    )?;
+    let paper = shared_paper(intent, &classes_in_use(&pages))?;
+    warn_if_boxes_left_the_sheet(&escaped, &overrun, paper, intent, warnings);
+    Ok(pages)
 }
 
 fn classes_in_use(pages: &crate::contracts::Pages) -> Vec<crate::contracts::PageClass> {
