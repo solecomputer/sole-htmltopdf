@@ -41,10 +41,10 @@ pub use contracts::{
     DisplayPage, Doctype, DocumentBase, DocumentContext, DocumentFacts, Dom, Edges, Error,
     ExternalLinks, FlowFragment, FontSize, FragmentTree, Furniture, GapValue, HostError,
     HtmlQuirksMode, ImageRequest, Images, InputRef, InternalLinks, Length, MarginBand, MarginRule,
-    Medium, OutputColours, Page, PageOrientation, PageSize, PageToken, Pages, PdfBytes, Piece,
-    PlacedFragment, PositionedRun, RenderHost, RenderMode, RenderOptions, RenderOutcome, Requester,
-    Rgb, Slot, SmartShrinking, StyledTree, StylesheetRef, SubdocumentId, TemplateNotice,
-    VerticalPlacement, Warning, Zoom, builtin_token, parse_template, resolve_token,
+    Medium, Opacity, OutputColours, Page, PageOrientation, PageSize, PageToken, Pages, PdfBytes,
+    Piece, PlacedFragment, PositionedRun, RenderHost, RenderMode, RenderOptions, RenderOutcome,
+    Requester, Rgb, RoundedOutline, Slot, SmartShrinking, StyledTree, StylesheetRef, SubdocumentId,
+    TemplateNotice, VerticalPlacement, Warning, Zoom, builtin_token, parse_template, resolve_token,
 };
 
 pub use encoding::Encoding;

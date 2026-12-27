@@ -50,6 +50,12 @@ pub(crate) fn by_long(name: &str) -> Option<&'static Flag> {
     if !name.starts_with("--") || name.starts_with("---") {
         return None;
     }
+
+    let name = if name == "--quirks" {
+        "--emulation"
+    } else {
+        name
+    };
     FLAGS.iter().find(|f| f.long == name)
 }
 
@@ -101,7 +107,7 @@ pub(crate) const FLAGS: &[Flag] = &[
         disposition: Disposition::Implemented,
     },
     Flag {
-        long: "--quirks",
+        long: "--emulation",
         short: None,
         value: Value::None,
         disposition: Disposition::Implemented,
@@ -156,7 +162,7 @@ pub(crate) const FLAGS: &[Flag] = &[
         short: Some('g'),
         value: Value::None,
         disposition: Disposition::Translated(
-            "only as partial grayscale; RGB images stay in colour; colours with equal gray tones can merge; --quirks uses the same rule",
+            "only as partial grayscale; RGB images stay in colour; colours with equal gray tones can merge; --emulation uses the same rule",
         ),
     },
     Flag {
@@ -627,7 +633,7 @@ pub(crate) const FLAGS: &[Flag] = &[
         value: Value::None,
         disposition: Disposition::ModeDependent {
             modern: "accepted and inert: smart shrinking is a wkhtmltopdf \
-                     0.12.6 quirk, reachable only with --quirks (emulation policy)",
+                     0.12.6 quirk, reachable only with --emulation (emulation policy)",
             emulation: "smart shrinking is on, which is the bundle's default",
         },
     },
@@ -724,8 +730,8 @@ pub(crate) const FLAGS: &[Flag] = &[
         value: Value::One("url"),
         disposition: Disposition::Translated(
             "the markup is drawn as text in the margin the invocation already \
-             declared: images, backgrounds, borders and table geometry inside \
-             a band are not drawn in this version, and the band never pushes \
+             declared: images, backgrounds and table geometry inside \
+             a band are not drawn in this version (square borders and rules are), and the band never pushes \
              the body down, so adding a footer cannot repaginate a document",
         ),
     },
@@ -789,8 +795,8 @@ pub(crate) const FLAGS: &[Flag] = &[
         value: Value::One("url"),
         disposition: Disposition::Translated(
             "the markup is drawn as text in the margin the invocation already \
-             declared: images, backgrounds, borders and table geometry inside \
-             a band are not drawn in this version, and the band never pushes \
+             declared: images, backgrounds and table geometry inside \
+             a band are not drawn in this version (square borders and rules are), and the band never pushes \
              the body down, so adding a header cannot repaginate a document",
         ),
     },

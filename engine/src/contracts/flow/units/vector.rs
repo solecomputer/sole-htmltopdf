@@ -303,6 +303,7 @@ pub(crate) struct FlowVector {
     pub(crate) y: Length,
     pub(crate) width: Length,
     pub(crate) height: Length,
+    pub(crate) opacity: crate::contracts::Opacity,
 }
 
 impl FlowVector {
@@ -313,6 +314,7 @@ impl FlowVector {
         y: f32,
         width: f32,
         height: f32,
+        opacity: crate::contracts::Opacity,
     ) -> Result<Self, Error> {
         let vector = Self {
             graphic,
@@ -320,6 +322,7 @@ impl FlowVector {
             y: Length::try_new(y, "a vector's top")?,
             width: bounded(width, "a vector's used width")?,
             height: bounded(height, "a vector's used height")?,
+            opacity,
         };
         vector.check_view_origin()?;
         Ok(vector)
@@ -341,11 +344,6 @@ impl FlowVector {
                 context: "a vector's view origin, placed",
             })
         }
-    }
-
-    #[must_use]
-    pub(crate) fn height(&self) -> Length {
-        self.height
     }
 
     #[must_use = "the moved vector is the only copy; keep it with its unit"]

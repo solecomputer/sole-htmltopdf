@@ -1,4 +1,6 @@
-use super::{Error, FontSize, Length, PageSide};
+use super::{
+    ColumnSpan, Error, FlexContainerStyle, FlexItemStyle, FontSize, Length, PageSide, TableStyle,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgb {
@@ -12,6 +14,12 @@ impl Rgb {
         red: 0.0,
         green: 0.0,
         blue: 0.0,
+    };
+
+    pub const WHITE: Self = Self {
+        red: 1.0,
+        green: 1.0,
+        blue: 1.0,
     };
 
     pub fn try_new(red: f32, green: f32, blue: f32) -> Result<Self, Error> {
@@ -41,6 +49,46 @@ impl Rgb {
     #[must_use]
     pub fn is_black(self) -> bool {
         self == Self::BLACK
+    }
+
+    #[must_use]
+    pub fn contrast_with(self, other: Self) -> f32 {
+        let (high, low) = {
+            let (a, b) = (self.luminance(), other.luminance());
+            if a >= b { (a, b) } else { (b, a) }
+        };
+        (high + 0.05) / (low + 0.05)
+    }
+
+    fn luminance(self) -> f32 {
+        let linear = |channel: f32| {
+            if channel <= 0.039_28 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(self.red) + 0.7152 * linear(self.green) + 0.0722 * linear(self.blue)
+    }
+
+    #[must_use]
+    pub fn over(self, alpha: f32, surface: Surface) -> Self {
+        let alpha = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let (behind_red, behind_green, behind_blue) = match surface {
+            Surface::Canvas => Rgb::WHITE.channels(),
+            Surface::Colour(colour) => colour.channels(),
+        };
+        let mix =
+            |front: f32, behind: f32| (front * alpha + behind * (1.0 - alpha)).clamp(0.0, 1.0);
+        Self {
+            red: mix(self.red, behind_red),
+            green: mix(self.green, behind_green),
+            blue: mix(self.blue, behind_blue),
+        }
     }
 }
 
@@ -138,14 +186,108 @@ impl WhiteSpace {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum WordWrap {
+    #[default]
+    Normal,
+
+    BreakWord,
+
+    OrdinaryOnly,
+
+    Anywhere,
+
+    BreakAll,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OverflowWrap {
+    #[default]
+    Normal,
+    BreakWord,
+    OrdinaryOnly,
+    Anywhere,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum WordBreak {
+    #[default]
+    Normal,
+    BreakAll,
+    OrdinaryOnly,
+    Anywhere,
+}
+
+impl WordWrap {
+    #[must_use]
+    pub(crate) const fn breaks_all(self) -> bool {
+        match self {
+            Self::BreakAll => true,
+            Self::Normal | Self::Anywhere | Self::BreakWord | Self::OrdinaryOnly => false,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn of(overflow: OverflowWrap, word: WordBreak) -> Self {
+        match word {
+            WordBreak::BreakAll => Self::BreakAll,
+            WordBreak::Anywhere => Self::Anywhere,
+            WordBreak::OrdinaryOnly => Self::OrdinaryOnly,
+            WordBreak::Normal => match overflow {
+                OverflowWrap::Normal => Self::Normal,
+                OverflowWrap::OrdinaryOnly => Self::OrdinaryOnly,
+                OverflowWrap::BreakWord => Self::BreakWord,
+                OverflowWrap::Anywhere => Self::Anywhere,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum TextTransform {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+impl TextTransform {
+    #[must_use]
+    pub(crate) fn apply(self, text: &str) -> String {
+        use unicode_segmentation::UnicodeSegmentation;
+        match self {
+            Self::None => text.to_owned(),
+            Self::Uppercase => text.to_uppercase(),
+            Self::Lowercase => text.to_lowercase(),
+            Self::Capitalize => {
+                let mut out = String::with_capacity(text.len());
+                for word in text.split_word_bounds() {
+                    let mut characters = word.chars();
+                    match characters.next() {
+                        Some(first) if first.is_alphanumeric() => {
+                            out.extend(first.to_uppercase());
+                            out.push_str(characters.as_str());
+                        }
+                        Some(_) | None => out.push_str(word),
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ListStyleType {
     #[default]
     Disc,
     Circle,
     Square,
     Decimal,
+    DecimalLeadingZero,
     LowerAlpha,
     UpperAlpha,
+    LowerGreek,
     LowerRoman,
     UpperRoman,
     None,
@@ -200,6 +342,17 @@ pub struct ComputedStyle {
 
     pub line_height: Spacing,
 
+    pub text_indent: Spacing,
+
+    pub(crate) letter_spacing: Spacing,
+    pub(crate) word_spacing: Spacing,
+
+    pub(crate) column_rule: Option<super::ColumnRule>,
+
+    pub(crate) rule_parts: Option<super::RuleParts>,
+
+    pub(crate) outline: Option<super::BoxOutline>,
+
     pub column_count: Option<u32>,
 
     pub column_width: Option<Spacing>,
@@ -214,7 +367,47 @@ pub struct ComputedStyle {
     pub(crate) marks: super::TextMarks,
     pub(crate) white_space: WhiteSpace,
 
+    pub(crate) tab_size: super::TabSize,
+
+    pub(crate) underline_offset: Option<Spacing>,
+
+    pub(crate) custom: Option<std::sync::Arc<super::Env>>,
+
+    pub(crate) caps: super::FontCaps,
+
+    pub(crate) quotes: super::Quotes,
+    pub(crate) counters: super::CounterOps,
+
+    pub(crate) box_shadows: Vec<super::BoxShadowSpec>,
+
+    pub(crate) shadows: Vec<super::UsedShadow>,
+
+    pub(crate) overflow_wrap: OverflowWrap,
+
+    pub(crate) word_break: WordBreak,
+
+    pub(crate) text_transform: TextTransform,
+
+    pub(crate) visibility: super::Visibility,
+
+    pub(crate) opacity: super::Opacity,
+
+    pub(crate) fade: super::Fade,
+
+    pub(crate) drawn_surface: Surface,
+
     pub(crate) min_width: Width,
+
+    pub(crate) min_height: Width,
+    pub(crate) max_height: Width,
+    pub(crate) object_fit: crate::contracts::ObjectFit,
+    pub(crate) object_position: crate::contracts::ObjectPosition,
+
+    pub(crate) aspect_ratio: Option<AspectRatio>,
+
+    pub(crate) text_shadow: Option<super::TextShadowSpec>,
+
+    pub(crate) border_radius: super::RadiusSpec,
 
     pub(crate) max_width: Width,
     pub(crate) table: TableStyle,
@@ -224,6 +417,7 @@ pub struct ComputedStyle {
 
     pub(crate) flex_item: FlexItemStyle,
     pub text_align: TextAlign,
+    pub text_align_last: Option<TextAlign>,
     pub font_family: FontFamily,
 
     pub(crate) font_families: std::sync::Arc<[String]>,
@@ -234,7 +428,11 @@ pub struct ComputedStyle {
 
     pub surface: Surface,
 
+    pub(crate) surface_declared: bool,
+
     pub paints: bool,
+
+    pub(crate) backdrop_lost: bool,
 
     pub colour: Rgb,
 }
@@ -305,6 +503,16 @@ pub enum Surface {
     Colour(Rgb),
 }
 
+impl Surface {
+    #[must_use]
+    pub(crate) fn colour_or_canvas(self) -> Rgb {
+        match self {
+            Self::Canvas => Rgb::WHITE,
+            Self::Colour(colour) => colour,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum BorderStyle {
     #[default]
@@ -336,96 +544,6 @@ pub enum Display {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum FlexDirection {
-    #[default]
-    Row,
-    Column,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum FlexJustify {
-    #[default]
-    Start,
-    End,
-    Center,
-    SpaceBetween,
-    SpaceAround,
-    SpaceEvenly,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum FlexAlign {
-    #[default]
-    Stretch,
-    Start,
-    End,
-    Center,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub(crate) enum FlexBasis {
-    #[default]
-    Auto,
-    Content,
-    Fixed(Spacing),
-    Percent(f32),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct FlexFactor(f32);
-
-impl FlexFactor {
-    pub(crate) const ZERO: Self = Self(0.0);
-    pub(crate) const ONE: Self = Self(1.0);
-
-    pub(crate) fn new(value: f32) -> Option<Self> {
-        (value.is_finite() && value >= 0.0).then_some(Self(value))
-    }
-
-    pub(crate) fn get(self) -> f32 {
-        self.0
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct FlexContainerStyle {
-    pub(crate) direction: FlexDirection,
-    pub(crate) justify: FlexJustify,
-    pub(crate) align_items: FlexAlign,
-    pub(crate) row_gap: Spacing,
-}
-
-impl Default for FlexContainerStyle {
-    fn default() -> Self {
-        Self {
-            direction: FlexDirection::Row,
-            justify: FlexJustify::Start,
-            align_items: FlexAlign::Stretch,
-            row_gap: Spacing::points(0.0),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct FlexItemStyle {
-    pub(crate) grow: FlexFactor,
-    pub(crate) shrink: FlexFactor,
-    pub(crate) basis: FlexBasis,
-    pub(crate) align_self: Option<FlexAlign>,
-}
-
-impl Default for FlexItemStyle {
-    fn default() -> Self {
-        Self {
-            grow: FlexFactor::ZERO,
-            shrink: FlexFactor::ONE,
-            basis: FlexBasis::Auto,
-            align_self: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FontFamily {
     #[default]
     Times,
@@ -445,55 +563,6 @@ pub enum FontStyle {
     #[default]
     Normal,
     Italic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum BorderModel {
-    #[default]
-    Separate,
-    Collapse,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum CellAlign {
-    Top,
-    #[default]
-    Middle,
-    Bottom,
-    Baseline,
-}
-
-impl CellAlign {
-    #[must_use]
-    pub(crate) fn offset(self, free: f32) -> Option<f32> {
-        match self {
-            Self::Top => Some(0.0),
-            Self::Middle => Some(free.max(0.0) / 2.0),
-            Self::Bottom => Some(free.max(0.0)),
-            Self::Baseline => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct TableStyle {
-    pub(crate) borders: BorderModel,
-    pub(crate) spacing_across: Spacing,
-    pub(crate) spacing_down: Spacing,
-    pub(crate) cell_align: CellAlign,
-}
-
-pub(crate) const DEFAULT_CELL_SPACING: f32 = 1.5;
-
-impl Default for TableStyle {
-    fn default() -> Self {
-        Self {
-            borders: BorderModel::Separate,
-            spacing_across: Spacing::points(DEFAULT_CELL_SPACING),
-            spacing_down: Spacing::points(DEFAULT_CELL_SPACING),
-            cell_align: CellAlign::Middle,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -623,12 +692,15 @@ impl Edges {
 pub struct Spacing {
     pub points: f32,
     pub em: f32,
+
+    pub(crate) rem: f32,
 }
 
 impl Spacing {
     pub const ZERO: Self = Self {
         points: 0.0,
         em: 0.0,
+        rem: 0.0,
     };
 
     #[must_use]
@@ -636,6 +708,7 @@ impl Spacing {
         Self {
             points: value,
             em: 0.0,
+            rem: 0.0,
         }
     }
 
@@ -644,19 +717,97 @@ impl Spacing {
         Self {
             points: 0.0,
             em: value,
+            rem: 0.0,
         }
     }
 
     #[must_use]
+    pub const fn rem(value: f32) -> Self {
+        Self {
+            points: 0.0,
+            em: 0.0,
+            rem: value,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_absolute(self) -> bool {
+        self.em == 0.0 && self.rem == 0.0
+    }
+
+    #[must_use]
+    pub(crate) fn is_finite(self) -> bool {
+        self.points.is_finite() && self.em.is_finite() && self.rem.is_finite()
+    }
+
+    #[must_use]
+    pub(crate) fn is_zero(self) -> bool {
+        self.points == 0.0 && self.em == 0.0 && self.rem == 0.0
+    }
+
+    #[must_use]
     pub(crate) fn is_negative(self) -> bool {
-        self.points < 0.0 || self.em < 0.0
+        self.points < 0.0 || self.em < 0.0 || self.rem < 0.0
+    }
+
+    #[must_use]
+    pub(crate) fn combined(self, other: Self, sign: f32) -> Self {
+        Self {
+            points: self.points + sign * other.points,
+            em: self.em + sign * other.em,
+            rem: self.rem + sign * other.rem,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn scaled(self, factor: f32) -> Self {
+        Self {
+            points: self.points * factor,
+            em: self.em * factor,
+            rem: self.rem * factor,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn within(self, limit: f32) -> bool {
+        [self.points, self.em, self.rem]
+            .iter()
+            .all(|part| part.is_finite() && part.abs() <= limit)
     }
 
     pub fn resolve(self, font_size: FontSize) -> Result<Length, Error> {
         Length::try_new(
-            self.em.mul_add(font_size.get(), self.points),
+            self.rem.mul_add(
+                font_size.root(),
+                self.em.mul_add(font_size.get(), self.points),
+            ),
             "resolving a relative length",
         )
+    }
+}
+
+const MOST_HEIGHT_POINTS: f32 = 1.0e6;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AspectRatio(f32);
+
+impl AspectRatio {
+    #[must_use]
+    pub(crate) fn try_new(width: f32, height: f32) -> Option<Self> {
+        let ratio = width / height;
+        (width.is_finite()
+            && height.is_finite()
+            && width > 0.0
+            && height > 0.0
+            && ratio.is_finite()
+            && ratio > 0.0)
+            .then_some(Self(ratio))
+    }
+
+    #[must_use]
+    pub(crate) fn height_of(self, width: Spacing) -> Option<Spacing> {
+        let height = width.scaled(1.0 / self.0);
+        height.within(MOST_HEIGHT_POINTS).then_some(height)
     }
 }
 
@@ -705,8 +856,7 @@ impl ColumnGap {
 
     #[must_use]
     pub fn try_length(spacing: Spacing) -> Option<Self> {
-        let finite = spacing.points.is_finite() && spacing.em.is_finite();
-        (finite && !spacing.is_negative()).then_some(Self(GapRepr::Length(spacing)))
+        (spacing.is_finite() && !spacing.is_negative()).then_some(Self(GapRepr::Length(spacing)))
     }
 
     #[must_use]
@@ -789,31 +939,6 @@ impl SpacingEdges {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ColumnSpan(usize);
-
-impl ColumnSpan {
-    pub(crate) const MAX: usize = 1000;
-
-    pub(crate) const ONE: Self = Self(1);
-
-    #[must_use]
-    pub(crate) const fn clamped(count: usize) -> Self {
-        if count < 1 {
-            Self(1)
-        } else if count > Self::MAX {
-            Self(Self::MAX)
-        } else {
-            Self(count)
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn get(self) -> usize {
-        self.0
-    }
-}
-
 #[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct StyledNode {
@@ -831,6 +956,8 @@ pub struct StyledNode {
     pub(crate) anchor: Option<crate::fragments::AnchorId>,
 
     pub(crate) span: ColumnSpan,
+
+    pub(crate) contents: bool,
     pub children: Vec<StyledNode>,
 }
 

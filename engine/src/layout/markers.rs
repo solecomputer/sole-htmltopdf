@@ -15,14 +15,18 @@ fn style_of(
     BoxStyle {
         lines: crate::contracts::LineLimits::default(),
 
-        marks: crate::contracts::TextMarks::marker(shape),
+        marks: crate::contracts::TextMarks::marker(shape).hidden_if(!item.marks.paints()),
         white_space: crate::contracts::WhiteSpace::Normal,
+        tab_size: crate::contracts::TabSize::INITIAL,
+        word_wrap: crate::contracts::WordWrap::Normal,
         link: None,
         authored_face,
         text_align: TextAlign::Left,
+        text_align_last: None,
         face: item.face,
         font_size: item.font_size,
         line_height: item.line_height,
+        text_indent: 0.0,
         colour: item.colour,
         surface: item.surface,
         band: item.band,
@@ -30,7 +34,9 @@ fn style_of(
 }
 
 pub(super) fn inside_pieces(marker: BoxMarker, item: &BoxStyle) -> Result<Vec<InlinePiece>, Error> {
-    let space = InlinePiece::Run(Run::of(item, " ".to_owned()));
+    let mut space_run = Run::of(item, " ".to_owned());
+    space_run.marks.tracking = crate::contracts::Tracking::NONE;
+    let space = InlinePiece::Run(space_run);
     match marker.content {
         MarkerContent::Glyph(glyph) => {
             let style = style_of(glyph.shape, glyph.authored_face, item);
@@ -80,7 +86,16 @@ fn attach_glyph(
     let room = width + 1.0;
     let mut pieces = vec![InlinePiece::Run(run)];
     if sink.units.len() == first_unit {
-        return emit_pieces(&mut pieces, &style, left, room, cursor, pending, sink);
+        return emit_pieces(
+            &mut pieces,
+            &style,
+            &mut 0.0,
+            left,
+            room,
+            cursor,
+            pending,
+            sink,
+        );
     }
     let mut units = FlowUnits::new();
     let mut decorations = Vec::new();
@@ -104,6 +119,7 @@ fn attach_glyph(
     emit_pieces(
         &mut pieces,
         &style,
+        &mut 0.0,
         left,
         room,
         &mut 0.0,
@@ -136,12 +152,17 @@ fn attach_picture(
         return emit_pieces(
             &mut pieces,
             &style,
+            &mut 0.0,
             left,
             width + 1.0,
             cursor,
             pending,
             sink,
         );
+    }
+
+    if !picture.is_seen() {
+        return Ok(());
     }
     let foot = sink.units.marker_foot(first_unit)?;
     let (drawn, link) = picture.place(left, foot.get() - picture.height(), sink)?;
@@ -160,8 +181,10 @@ fn picture_of(image: PlacedImage, item: &BoxStyle) -> Picture {
         None,
         Width::Auto,
         Width::Auto,
+        crate::contracts::PictureStyle::default(),
         item.font_size,
     )
+    .seen(&item.marks)
 }
 
 fn within_line(image: PlacedImage, line: f32) -> PlacedImage {

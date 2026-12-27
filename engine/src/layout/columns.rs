@@ -4,8 +4,9 @@ use super::inline::{BoxStyle, emit_pieces};
 use std::ops::Range;
 
 use crate::contracts::{
-    Band, BorderSide, BoxNode, CellFlow, Display, Error, FlowUnit, FlowUnits, InlineContent,
-    Length, MAX_COLUMN_COUNT, RowOutcome, UnitKind, UsableHeight, WhiteSpace,
+    Band, BorderSide, BoxNode, CellFlow, CellShade, ColumnRule, Display, Error, FlowUnit,
+    FlowUnits, InlineContent, Length, MAX_COLUMN_COUNT, RowOutcome, UnitKind, UsableHeight,
+    WhiteSpace,
 };
 
 const MAX_ATOMS: usize = 200;
@@ -177,8 +178,29 @@ fn lay_atom(
     sink: &mut Sink<'_>,
 ) -> Result<(), Error> {
     let mut inline = Vec::new();
-    place_children(atom, &mut inline, style, left, width, cursor, pending, sink)?;
-    emit_pieces(&mut inline, style, left, width, cursor, pending, sink)
+
+    let mut indent = 0.0_f32;
+    place_children(
+        atom,
+        &mut inline,
+        style,
+        &mut indent,
+        left,
+        width,
+        cursor,
+        pending,
+        sink,
+    )?;
+    emit_pieces(
+        &mut inline,
+        style,
+        &mut indent,
+        left,
+        width,
+        cursor,
+        pending,
+        sink,
+    )
 }
 
 struct Group {
@@ -313,8 +335,46 @@ fn lay_canonical(
         }
     }
 
-    if !decorations.is_empty() {
-        sink.columns.borders = sink.columns.borders.saturating_add(decorations.len());
+    let outlines = decorations
+        .iter()
+        .filter(|paint| {
+            matches!(
+                paint,
+                super::contracts::BoxPaint::Outline(_) | super::contracts::BoxPaint::OutlineLost
+            )
+        })
+        .count();
+    for _ in 0..outlines {
+        sink.decorations
+            .push(super::contracts::BoxPaint::OutlineLost);
+    }
+
+    let (shadow_records, shadows_lost) =
+        decorations
+            .iter()
+            .fold((0_usize, 0_usize), |(records, lost), paint| match paint {
+                super::contracts::BoxPaint::Shadow(record) => (
+                    records.saturating_add(1),
+                    lost.saturating_add(record.shadows().len()),
+                ),
+                super::contracts::BoxPaint::ShadowLost(count) => {
+                    (records.saturating_add(1), lost.saturating_add(*count))
+                }
+                super::contracts::BoxPaint::Border(_)
+                | super::contracts::BoxPaint::Fill(_)
+                | super::contracts::BoxPaint::Outline(_)
+                | super::contracts::BoxPaint::OutlineLost => (records, lost),
+            });
+    if shadows_lost > 0 {
+        sink.decorations
+            .push(super::contracts::BoxPaint::ShadowLost(shadows_lost));
+    }
+    let borders = decorations
+        .len()
+        .saturating_sub(outlines)
+        .saturating_sub(shadow_records);
+    if borders > 0 {
+        sink.columns.borders = sink.columns.borders.saturating_add(borders);
     }
     let laid = units.take_units();
     let pieces = pieces_of(&groups, &laid);
@@ -361,6 +421,30 @@ fn column_cells(
     Ok((cells, height))
 }
 
+fn rule_shades(
+    rule: ColumnRule,
+    per_column: &[Vec<usize>],
+    left: f32,
+    width: f32,
+    gap: f32,
+) -> Result<Vec<CellShade>, Error> {
+    let mut shades = Vec::new();
+    for (index, pair) in per_column.windows(2).enumerate() {
+        if pair.iter().any(Vec::is_empty) {
+            continue;
+        }
+        let centre = left + count_as_f32(index + 1) * width + count_as_f32(index) * gap + gap / 2.0;
+        for (strip_left, strip_width) in rule.strips(centre) {
+            shades.push(CellShade {
+                left: Length::try_new(strip_left, "the left of a column rule")?,
+                width: Length::try_new(strip_width, "the width of a column rule")?,
+                colour: rule.colour(),
+            });
+        }
+    }
+    Ok(shades)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "the layout call mirrors the flex and table placement signatures it replaces at one call site"
@@ -373,6 +457,7 @@ pub(super) fn place_columns(
     band: Band,
     left: f32,
     available: f32,
+    rule: Option<ColumnRule>,
     cursor: &mut f32,
     pending: &mut Collapse,
     sink: &mut Sink<'_>,
@@ -394,7 +479,12 @@ pub(super) fn place_columns(
         }
     };
 
-    let mut canonical = lay_canonical(atoms, style, left, width, sink)?;
+    let column_style = BoxStyle {
+        band: Band::of(style.surface, left, width)?,
+
+        ..style.clone()
+    };
+    let mut canonical = lay_canonical(atoms, &column_style, left, width, sink)?;
     let weights: Vec<f32> = canonical.pieces.iter().map(|piece| piece.weight).collect();
 
     let usable = sink.usable.get();
@@ -412,10 +502,15 @@ pub(super) fn place_columns(
         }
         ragged |= per_column.iter().any(Vec::is_empty);
         let keeps_leading_gap = run.start == 0;
-        let (cells, height) =
+        let (mut cells, height) =
             column_cells(&mut canonical, &per_column, width, gap, keeps_leading_gap)?;
         if height <= 0.0 {
             continue;
+        }
+
+        if let (Some(rule), Some(first)) = (rule, cells.first_mut()) {
+            let shades = rule_shades(rule, &per_column, left, width, gap)?;
+            *first = std::mem::replace(first, CellFlow::new(Vec::new())).with_shade(shades);
         }
         let row_top = *cursor;
         let emitted = emit_row(row_top, height, band, cells, sink)?;

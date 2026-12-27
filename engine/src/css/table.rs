@@ -1,14 +1,21 @@
 use super::contracts::Property;
 use super::declarations::{Outcome, keyword, parse_length_value};
-use crate::contracts::{BorderModel, Spacing};
+use crate::contracts::{BorderModel, Spacing, TableLayout};
 
 pub(super) fn value_of(name: &str, parser: &mut cssparser::Parser<'_, '_>) -> Option<Outcome> {
-    if name != "border-collapse" && name != "border-spacing" {
+    if !matches!(name, "border-collapse" | "border-spacing" | "table-layout") {
         return None;
     }
 
     if super::border::css_wide_keyword(parser).is_some() {
         return Some(Outcome::Refused(format!("{name}: a CSS-wide keyword")));
+    }
+    if name == "table-layout" {
+        return Some(match keyword(parser).as_deref() {
+            Some("auto") => Outcome::Value(Property::TableLayout(TableLayout::Auto)),
+            Some("fixed") => Outcome::Value(Property::TableLayout(TableLayout::Fixed)),
+            _ => Outcome::Malformed,
+        });
     }
     Some(if name == "border-collapse" {
         match keyword(parser).as_deref() {
@@ -26,7 +33,7 @@ fn spacing(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
         parser
             .try_parse(parse_length_value)
             .ok()
-            .filter(|value: &Spacing| value.points >= 0.0 && value.em >= 0.0)
+            .filter(|value: &Spacing| !value.is_negative())
     };
     let Some(across) = length(parser) else {
         return Outcome::Malformed;

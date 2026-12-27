@@ -246,6 +246,17 @@ fn style(name: &str, parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
 }
 
 fn align(name: &str, parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
+    if let Ok(percentage) = parser.try_parse(cssparser::Parser::expect_percentage) {
+        if !percentage.is_finite() || percentage.abs() > 100.0 {
+            return Outcome::Refused(format!("{name}: a percentage beyond 10000%"));
+        }
+        return Outcome::Value(Property::VerticalAlign(VerticalAlign::RaisePercent(
+            percentage,
+        )));
+    }
+    if let Ok(spacing) = parser.try_parse(super::declarations::parse_length_value) {
+        return Outcome::Value(Property::VerticalAlign(VerticalAlign::Raise(spacing)));
+    }
     let Ok(word) = parser.try_parse(cssparser::Parser::expect_ident_cloned) else {
         return Outcome::Refused(name.to_owned());
     };

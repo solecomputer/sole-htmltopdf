@@ -2,7 +2,7 @@ use super::contracts::RowFrame;
 use super::grid::{GridEdge, GridSpan, grid_spans, spanned_width};
 use crate::contracts::{BoxNode, CellFlow, Error, FlowUnit, FlowUnits, Length};
 use crate::layout::blocks::{Collapse, place};
-use crate::layout::contracts::{ColumnLosses, Decoration, Escapes, LineOverruns, OwnBorder, Sink};
+use crate::layout::contracts::{Decoration, OwnBorder, ScratchTallies, Sink};
 
 #[must_use]
 fn baseline_row(held: &[HeldCell], laid: &[(FlowUnits, f32)], height: f32) -> (f32, f32) {
@@ -81,8 +81,17 @@ pub(crate) fn place_row(
 
         let mut fresh = Collapse::default();
         let border = cell.border;
+        let ink = cell.marks.paints();
         let align = cell.table.cell_align;
-        let shade = cell_shades(cell.surface, surface, slot, frame, x, column)?;
+        let shade = cell_shades(
+            cell.surface,
+            surface,
+            cell.surface_declared,
+            slot,
+            frame,
+            x,
+            column,
+        )?;
 
         let inset_bottom = cell.padding.bottom.get() + cell.border.bottom.used_width();
         let mut inner = Vec::new();
@@ -128,6 +137,7 @@ pub(crate) fn place_row(
             left: x,
             width: column,
             border,
+            ink,
             inner,
         });
         height = height.max(local_cursor).max(minimum.unwrap_or(0.0));
@@ -178,47 +188,6 @@ pub(crate) fn place_row(
     Ok(())
 }
 
-#[derive(Default)]
-struct ScratchTallies {
-    units: FlowUnits,
-    escaped: Escapes,
-    overrun: LineOverruns,
-    refitted: (usize, f32),
-    limited: crate::contracts::ShortestLimits,
-    decorations: Vec<crate::layout::BoxPaint>,
-    ignored_borders: usize,
-    columns: ColumnLosses,
-    unmeasured_baselines: usize,
-    not_enclosing: usize,
-    trimmed_leading: (usize, f32),
-}
-
-impl ScratchTallies {
-    fn sink(
-        &mut self,
-        usable: crate::contracts::UsableHeight,
-        sheet: crate::contracts::UsableWidth,
-    ) -> Sink<'_> {
-        Sink {
-            units: &mut self.units,
-            usable,
-            sheet,
-            measuring: true,
-            escaped: &mut self.escaped,
-            overrun: &mut self.overrun,
-            refitted: &mut self.refitted,
-            limited: &mut self.limited,
-            breaks: None,
-            decorations: &mut self.decorations,
-            ignored_borders: &mut self.ignored_borders,
-            columns: &mut self.columns,
-            unmeasured_baselines: &mut self.unmeasured_baselines,
-            not_enclosing: &mut self.not_enclosing,
-            trimmed_leading: &mut self.trimmed_leading,
-        }
-    }
-}
-
 pub(crate) fn natural_row_height(
     cells: &[BoxNode],
     surface: crate::contracts::Surface,
@@ -256,6 +225,7 @@ fn cell_minimum(declared: f32, cell: &BoxNode) -> f32 {
 fn cell_shades(
     cell: crate::contracts::Surface,
     row: crate::contracts::Surface,
+    declared: bool,
     place: GridSpan,
     frame: RowFrame<'_>,
     left: f32,
@@ -272,7 +242,7 @@ fn cell_shades(
             Surface::Canvas => Vec::new(),
         });
     }
-    if frame.surfaces.is_empty() || place.columns() == 1 {
+    if declared || frame.surfaces.is_empty() || place.columns() == 1 {
         return Ok(Vec::new());
     }
 
@@ -361,6 +331,8 @@ struct HeldCell {
     left: f32,
     width: f32,
     border: crate::contracts::BorderEdges,
+
+    ink: bool,
     align: crate::contracts::CellAlign,
     shades: Vec<crate::contracts::CellShade>,
 
@@ -415,7 +387,7 @@ fn attach_cell_decorations(
             }
         }
 
-        if cell.border.any() {
+        if cell.border.any() && cell.ink {
             match Decoration::new(
                 Some(Length::try_new(top, "a cell decoration's top")?),
                 Length::try_new(top + emitted, "a cell decoration's bottom")?,

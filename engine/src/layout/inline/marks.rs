@@ -8,16 +8,15 @@ pub(crate) fn make_room(
     baseline_offset: f32,
 ) -> (f32, f32) {
     let members = || line.iter().filter_map(|token| runs.get(token.run));
-    let (above, below) = members().filter(|run| run.marks.raise != 0.0).fold(
-        (0.0_f32, 0.0_f32),
-        |(above, below), run| {
+    let (above, below) = members()
+        .filter(|run| run.marks.raise != 0.0 && run.picture.is_none())
+        .fold((0.0_f32, 0.0_f32), |(above, below), run| {
             let (ink_above, ink_below) = run.ink_extent();
             (
                 above.max(ink_above - baseline_offset),
                 below.max(ink_below - (line_height - baseline_offset)),
             )
-        },
-    );
+        });
     super::pictures::make_room(
         members(),
         line_height + above + below,

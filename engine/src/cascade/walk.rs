@@ -5,15 +5,27 @@ use super::{
 };
 
 pub(super) struct Walk<'a> {
-    rules: &'a [css::Rule],
-    diagnostics: &'a mut Diagnostics,
+    pub(super) rules: &'a [css::Rule],
+    pub(super) diagnostics: &'a mut Diagnostics,
     colours: crate::contracts::Colours,
-    policy: CascadePolicy,
+    pub(super) policy: CascadePolicy,
     link_refusals: &'a mut crate::contracts::LinkRefusals,
     fragment_table: &'a crate::fragments::FragmentTable,
     fragment_sources: &'a mut crate::fragments::FragmentSources,
 
     inside_svg: bool,
+
+    pub(super) pending: Option<(std::rc::Rc<Node>, crate::selector::PseudoElement)>,
+
+    pub(super) generated_bytes: usize,
+
+    pub(super) in_generated: bool,
+
+    root_established: bool,
+
+    custom: super::custom::CustomState,
+
+    pub(super) counters: super::counters::Counters,
 }
 
 impl<'a> Walk<'a> {
@@ -35,6 +47,12 @@ impl<'a> Walk<'a> {
             fragment_table,
             fragment_sources,
             inside_svg: false,
+            pending: None,
+            generated_bytes: 0,
+            in_generated: false,
+            root_established: false,
+            custom: super::custom::CustomState::new(),
+            counters: super::counters::Counters::default(),
         }
     }
 
@@ -54,9 +72,16 @@ impl<'a> Walk<'a> {
             border: crate::contracts::BorderEdges::default(),
 
             text_align: inherited.text_align,
+            text_align_last: inherited.text_align_last,
 
             line_height: inherited.line_height,
+            text_indent: inherited.text_indent,
+            letter_spacing: inherited.letter_spacing,
+            word_spacing: inherited.word_spacing,
 
+            column_rule: None,
+            rule_parts: None,
+            outline: None,
             column_count: None,
             column_width: None,
             column_gap: crate::contracts::ColumnGap::normal(),
@@ -64,7 +89,9 @@ impl<'a> Walk<'a> {
             colour: inherited.colour,
 
             surface: inherited.surface,
+            surface_declared: false,
             paints: inherited.paints,
+            backdrop_lost: inherited.backdrop_lost,
 
             font_family: inherited.font_family,
             font_families: inherited.font_families.clone(),
@@ -93,10 +120,41 @@ impl<'a> Walk<'a> {
             },
 
             white_space: inherited.white_space,
+            tab_size: inherited.tab_size,
+            underline_offset: inherited.underline_offset,
+
+            custom: inherited.custom.clone(),
+            overflow_wrap: inherited.overflow_wrap,
+            word_break: inherited.word_break,
+
+            text_transform: inherited.text_transform,
+
+            visibility: inherited.visibility,
+
+            opacity: crate::contracts::Opacity::ONE,
+            fade: inherited.fade,
+            drawn_surface: inherited.drawn_surface,
             max_width: crate::contracts::Width::Auto,
             min_width: crate::contracts::Width::Auto,
+            min_height: crate::contracts::Width::Auto,
+            aspect_ratio: None,
 
-            table: inherited.table,
+            text_shadow: inherited.text_shadow,
+
+            caps: inherited.caps,
+            quotes: inherited.quotes.clone(),
+            counters: crate::contracts::CounterOps::default(),
+            box_shadows: Vec::new(),
+            shadows: Vec::new(),
+            max_height: crate::contracts::Width::Auto,
+            object_fit: crate::contracts::ObjectFit::Fill,
+            object_position: crate::contracts::ObjectPosition::default(),
+            border_radius: crate::contracts::RadiusSpec::SQUARE,
+
+            table: crate::contracts::TableStyle {
+                layout: crate::contracts::TableLayout::Auto,
+                ..inherited.table
+            },
 
             marks: crate::contracts::TextMarks::default(),
 
@@ -121,9 +179,56 @@ impl<'a> Walk<'a> {
             self.policy.presentational_hints,
             self.policy.box_widths,
         );
-        for declared in ordered_declarations(node, self.rules, inline.as_ref(), &presentational) {
+
+        let (subject_node, subject) = match self.pending.take() {
+            Some((origin, which)) => (origin, crate::selector::Subject::Pseudo(which)),
+            None => (std::rc::Rc::clone(node), crate::selector::Subject::Element),
+        };
+        let ordered = ordered_declarations(
+            &subject_node,
+            self.rules,
+            inline.as_ref(),
+            &presentational,
+            subject,
+        );
+
+        style.custom = super::custom::environment(
+            &ordered,
+            inherited.custom.as_ref(),
+            &mut self.custom,
+            self.diagnostics,
+        );
+        let mut properties = super::custom::prepare(
+            &ordered,
+            style.custom.as_ref(),
+            &mut self.custom,
+            self.diagnostics,
+            self.policy.box_widths,
+        );
+        let root = !self.root_established && node.tag().is_some();
+        super::specified::choose_size(
+            &mut properties,
+            &mut style,
+            inherited,
+            root,
+            self.diagnostics,
+        );
+
+        if root {
+            style.font_size = style.font_size.rooted_here();
+            self.root_established = true;
+        }
+        for property in properties {
+            let Some(property) = super::specified::settle(
+                property,
+                inherited.font_size,
+                style.font_size,
+                self.diagnostics,
+            ) else {
+                continue;
+            };
             apply(
-                declared.property.clone(),
+                property,
                 &mut style,
                 inherited,
                 &mut borders,
@@ -132,6 +237,7 @@ impl<'a> Walk<'a> {
                 &mut self.diagnostics.out_of_range,
             );
         }
+        display_state.settle_grid(&mut style);
 
         let declared_foreground = paint.foreground.is_some();
         let (lines, vertical_align) = (paint.lines, paint.vertical_align);
@@ -139,22 +245,86 @@ impl<'a> Walk<'a> {
             (paint.decoration_colour, paint.decoration_thickness);
         let decoration_style = paint.decoration_style;
         let declared_align = paint.declared_align;
+
+        let declared_surface = matches!(
+            paint.background,
+            Some(css::BackgroundValue::Colour(_) | css::BackgroundValue::Translucent { .. })
+        );
         let painted = paint.promote(
             inherited.surface,
             inherited.colour,
             inherited.paints,
+            inherited.backdrop_lost,
             style.display,
             self.colours,
         );
         style.colour = painted.colour;
         style.surface = painted.surface;
+        style.surface_declared = declared_surface && painted.refusal.is_none();
         style.paints = painted.paints;
+        style.backdrop_lost = painted.backdrop_lost;
+
+        let is_column = matches!(
+            style.display,
+            crate::contracts::Display::Column | crate::contracts::Display::ColumnGroup
+        );
+        if style.visibility == crate::contracts::Visibility::Collapse
+            && inherited.visibility != crate::contracts::Visibility::Collapse
+        {
+            if is_column {
+                self.diagnostics
+                    .translated
+                    .record("visibility: collapse on a column: its cells are still drawn");
+            } else if matches!(
+                style.display,
+                crate::contracts::Display::Row | crate::contracts::Display::RowGroup
+            ) {
+                self.diagnostics.translated.record("visibility: collapse");
+            }
+        }
+        let becomes_canvas = match node.tag() {
+            Some("html") => true,
+            Some("body") => matches!(inherited.surface, crate::contracts::Surface::Canvas),
+            _ => false,
+        };
+        if !style.visibility.paints() && !becomes_canvas && !is_column {
+            style.surface = inherited.surface;
+            style.surface_declared = false;
+        }
+        if painted.ink_dropped {
+            self.diagnostics.translated.record(
+                "color: not applied where the background above was not painted and it would not read on the page",
+            );
+        }
         if let Some(what) = painted.refusal {
             self.diagnostics
                 .translated
                 .record(&paired_refusal(&what, declared_foreground));
         }
         style.border = borders.promote(style.font_size, style.colour);
+
+        style.rule_parts = borders.rule.parts(style.font_size).ok();
+        style.column_rule = match borders.rule.promote(style.font_size, style.colour) {
+            Ok(Some(_)) if !style.visibility.paints() => None,
+            Ok(Some(_)) if self.in_band() => {
+                self.diagnostics
+                    .unsupported
+                    .record("column-rule in page furniture");
+                None
+            }
+            Ok(rule) => rule,
+            Err(_) => {
+                self.diagnostics.out_of_range.record("column-rule-width");
+                None
+            }
+        };
+        style.outline = self.outline_of(&borders, &style);
+        style.shadows = self.box_shadows_of(&style);
+
+        if let Ok(length) = style.text_indent.resolve(style.font_size) {
+            style.text_indent = crate::contracts::Spacing::points(length.get());
+        }
+        let tracking = self.settle_tracking(&mut style);
         let (cell_align, refused) =
             super::cells::align(declared_align, inherited.table.cell_align, style.display);
         style.table.cell_align = cell_align;
@@ -167,8 +337,14 @@ impl<'a> Walk<'a> {
         let is_table = style.display == crate::contracts::Display::Table;
         let table_admitted =
             is_table && self.policy.table_height == crate::contracts::TableHeightRules::Admitted;
+        let is_block = style.display == crate::contracts::Display::Block;
+
+        let picture_tag = matches!(node.tag(), Some("img" | "svg"));
         match style.height {
             crate::contracts::Width::Auto => {}
+            crate::contracts::Width::Fixed(_) | crate::contracts::Width::Percent(_)
+                if picture_tag => {}
+            crate::contracts::Width::Fixed(_) if is_block => {}
             crate::contracts::Width::Fixed(_) if is_cell => {}
             crate::contracts::Width::Fixed(_) if table_admitted => {}
             crate::contracts::Width::Percent(_) if is_cell => {
@@ -189,24 +365,16 @@ impl<'a> Walk<'a> {
                 }
             }
         }
+        let own_step =
+            self.settle_fade(&mut style, inherited, node.tag(), is_column, becomes_canvas);
 
-        let line_style = crate::contracts::LineStyle {
-            colour: decoration_colour.map_or(style.colour, |colour| colour.resolve(style.colour)),
-            thickness: match decoration_thickness {
-                None | Some(crate::css::DecorationThickness::Auto) => None,
-                Some(crate::css::DecorationThickness::Length(spacing)) => {
-                    if let Ok(length) = spacing.resolve(style.font_size) {
-                        Some(length)
-                    } else {
-                        self.diagnostics.translated.record(
-                            "text-decoration-thickness: the length could not be resolved; the default thickness is drawn",
-                        );
-                        None
-                    }
-                }
-            },
-            style: decoration_style,
-        };
+        let line_style = super::underline::line_style(
+            &mut style,
+            decoration_colour,
+            decoration_thickness,
+            decoration_style,
+            &mut self.diagnostics.translated,
+        );
         style.marks = inherited.marks.of_child(
             lines,
             line_style,
@@ -214,7 +382,26 @@ impl<'a> Walk<'a> {
             vertical_align,
             style.display,
             inherited.font_size,
+            style.font_size,
+            style.line_height,
+            style.visibility.paints(),
+            tracking,
+            style.fade,
+            own_step,
         );
+
+        style.marks.shadow = self.resolve_text_shadow(&style);
+
+        let display_state = super::contents::settle(display_state, node.tag(), self.diagnostics);
+        if !display_state.is_hidden()
+            && is_table
+            && style.table.layout == crate::contracts::TableLayout::Fixed
+            && matches!(style.width, crate::contracts::Width::Auto)
+        {
+            self.diagnostics
+                .translated
+                .record("table-layout: fixed with an auto width uses the automatic layout");
+        }
 
         if display_state.is_hidden() {
             return None;
@@ -262,7 +449,7 @@ impl<'a> Walk<'a> {
         };
 
         let image = std::mem::take(&mut style.list.image);
-        style.list = list_of(
+        style.list = super::list_facts::list_of(
             node,
             style.list.marker,
             style.list.position,
@@ -286,7 +473,18 @@ impl<'a> Walk<'a> {
 
         let tag = node.tag().map(str::to_owned);
         let text = match &node.kind {
-            NodeKind::Text(contents) => Some(contents.take()),
+            NodeKind::Text(contents)
+                if std::iter::successors(node.parent_node(), |parent| parent.parent_node())
+                    .any(|parent| {
+                        parent.tag() == Some("bdi")
+                            || parent
+                                .attr("dir")
+                                .is_some_and(|value| value.eq_ignore_ascii_case("auto"))
+                    }) =>
+            {
+                Some(super::soft_hyphen::dropped(contents.borrow().clone()))
+            }
+            NodeKind::Text(contents) => Some(super::soft_hyphen::dropped(contents.take())),
             NodeKind::Document
             | NodeKind::Doctype { .. }
             | NodeKind::Element { .. }
@@ -312,15 +510,20 @@ impl<'a> Walk<'a> {
         }
 
         let is_picture = image.is_some() || graphic.is_some();
+        self.admit_block_heights(&mut style, is_picture, node.tag(), inherited.display);
         self.admit_box_widths(&mut style, inherited.display, is_picture);
         self.admit_margins(&mut style, inherited.display, is_picture);
 
+        if !self.in_generated {
+            self.apply_counters(&style.counters);
+        }
         let children = if graphic.is_some() {
             Vec::new()
         } else {
             let outer = self.inside_svg;
             self.inside_svg = outer || node.tag() == Some("svg");
-            let children = self.style_children(node, &style, link.as_ref());
+            let basis = super::contents::basis(&style, inherited, display_state);
+            let children = self.style_children(node, &basis, link.as_ref());
             self.inside_svg = outer;
             children
         };
@@ -330,6 +533,21 @@ impl<'a> Walk<'a> {
                 std::rc::Rc::as_ptr(node).addr(),
             ));
 
+        let style = if style.fade.is_identity() {
+            style
+        } else {
+            self.diagnostics.translated.record(
+                "opacity: colours are blended with what is behind the element, so overlapping parts of one faded element do not show through each other",
+            );
+            let declared = style.surface;
+            let in_band = self.in_band();
+            let mut faded = style.drawn_under_fade();
+
+            if in_band {
+                faded.surface = declared;
+            }
+            faded
+        };
         Some(StyledNode {
             tag,
             text,
@@ -339,90 +557,157 @@ impl<'a> Walk<'a> {
             link,
             anchor,
             span,
+            contents: matches!(display_state, SpecifiedDisplay::Contents),
             children,
         })
     }
 
-    fn admit_box_widths(
+    fn outline_of(
         &mut self,
-        style: &mut ComputedStyle,
-        parent: crate::contracts::Display,
-        is_picture: bool,
-    ) {
-        use crate::contracts::{BoxWidthRules, Width};
-        if is_picture {
-            if style.min_width != Width::Auto {
-                self.diagnostics
-                    .unsupported
-                    .record("min-width on an image or a drawn svg");
-                style.min_width = Width::Auto;
+        borders: &super::specified::SpecifiedEdges,
+        style: &ComputedStyle,
+    ) -> Option<crate::contracts::BoxOutline> {
+        use crate::contracts::Display;
+        let outline = match borders.outline.promote_outline(
+            borders.outline_offset,
+            style.font_size,
+            style.colour,
+        ) {
+            Ok(Some(outline)) => outline,
+            Ok(None) => return None,
+            Err(_) => {
+                self.diagnostics.out_of_range.record("outline-width");
+                return None;
             }
-            return;
-        }
-        let block_here = block_in_flow(style.display, parent);
-        let admitted = self.policy.box_widths == BoxWidthRules::Admitted && block_here;
-        if admitted {
-            return;
-        }
-        let quirks = self.policy.box_widths == BoxWidthRules::Refused && block_here;
-        let (min_named, max_named) = if quirks {
-            (
-                "min-width on a block box under --quirks",
-                "max-width on a block box under --quirks",
-            )
-        } else {
-            (
-                "min-width on an element that is not a block box (flex items and containers, table parts and inline boxes do not take it yet)",
-                "max-width on an element that is not a block box (flex items and containers, table parts and inline boxes do not take it yet)",
-            )
         };
-        if style.min_width != Width::Auto {
-            self.diagnostics.unsupported.record(min_named);
-            style.min_width = Width::Auto;
+        if !style.visibility.paints() {
+            return None;
         }
-        if style.max_width != Width::Auto {
-            self.diagnostics.unsupported.record(max_named);
-            style.max_width = Width::Auto;
+        let unsupported = match style.display {
+            Display::Block
+            | Display::Flex
+            | Display::InlineFlex
+            | Display::InlineBlock
+            | Display::Table => None,
+            Display::Inline => Some("outline on an inline element"),
+            Display::RowGroup | Display::Row => Some("outline on a table row or row group"),
+            Display::Cell => Some("outline on a table cell"),
+            Display::ColumnGroup | Display::Column => Some("outline on a table column"),
+        };
+        if let Some(what) = unsupported {
+            self.diagnostics.unsupported.record(what);
+            return None;
         }
-    }
-
-    fn admit_margins(
-        &mut self,
-        style: &mut ComputedStyle,
-        parent: crate::contracts::Display,
-        is_picture: bool,
-    ) {
-        use crate::contracts::{PageEdge, Spacing};
-        let block = block_in_flow(style.display, parent) && !is_picture;
-        for edge in [
-            PageEdge::Top,
-            PageEdge::Right,
-            PageEdge::Bottom,
-            PageEdge::Left,
-        ] {
-            if !style.auto_margins.get(edge) {
-                continue;
-            }
-            let horizontal = matches!(edge, PageEdge::Left | PageEdge::Right);
-            if block && horizontal {
-                style.margin.set(edge, Spacing::ZERO);
-                continue;
-            }
-            if block {
-                style.margin.set(edge, Spacing::ZERO);
-                style.auto_margins.set(edge, false);
-                continue;
-            }
-            let why = if is_picture {
-                "on an image or a drawn svg"
-            } else {
-                "on an element that is not a block box (flex items and containers, table parts and inline boxes do not take it yet)"
-            };
+        if self.in_band() {
             self.diagnostics
                 .unsupported
-                .record(&format!("{}: auto {why}", side_name(edge)));
-            style.auto_margins.set(edge, false);
+                .record("outline in page furniture");
+            return None;
         }
+        Some(outline)
+    }
+
+    pub(super) fn in_band(&self) -> bool {
+        self.policy.links == crate::contracts::LinkPolicy::FurnitureUnavailable
+    }
+
+    fn settle_fade(
+        &mut self,
+        style: &mut ComputedStyle,
+        inherited: &ComputedStyle,
+        tag: Option<&str>,
+        is_column: bool,
+        becomes_canvas: bool,
+    ) -> crate::contracts::Fade {
+        use crate::contracts::{Fade, Opacity, Surface};
+        if is_column && style.opacity != Opacity::ONE {
+            self.diagnostics
+                .unsupported
+                .record("opacity on a table column");
+            style.opacity = Opacity::ONE;
+        }
+        let in_band = self.in_band();
+        let draws_surface = style.surface_declared && !in_band;
+        let canvas_body = tag == Some("body") && becomes_canvas;
+        let surface_fade = if canvas_body {
+            inherited.fade
+        } else {
+            Fade::IDENTITY
+        };
+        let behind = if canvas_body && draws_surface {
+            surface_fade.ink(style.surface.colour_or_canvas())
+        } else {
+            match inherited.marks.highlight {
+                Some(highlight) if style.display == crate::contracts::Display::Inline => highlight,
+                Some(_) | None => inherited.drawn_surface.colour_or_canvas(),
+            }
+        };
+        style.fade = inherited.fade.then(style.opacity, behind);
+
+        let step = Fade::IDENTITY.then(style.opacity, behind);
+        style.drawn_surface = match style.surface {
+            Surface::Colour(colour) if draws_surface => {
+                let fade = if canvas_body {
+                    surface_fade
+                } else {
+                    style.fade
+                };
+                Surface::Colour(fade.ink(colour))
+            }
+            Surface::Colour(_) | Surface::Canvas => inherited.drawn_surface,
+        };
+        step
+    }
+
+    fn resolve_text_shadow(
+        &mut self,
+        style: &ComputedStyle,
+    ) -> Option<crate::contracts::TextShadow> {
+        let spec = style.text_shadow?;
+        let (Ok(dx), Ok(dy)) = (
+            spec.dx.resolve(style.font_size),
+            spec.dy.resolve(style.font_size),
+        ) else {
+            self.diagnostics
+                .translated
+                .record("text-shadow: an offset could not be resolved; no shadow is drawn");
+            return None;
+        };
+        let colour = match spec.ink {
+            crate::contracts::ShadowInk::Current => style.colour,
+            crate::contracts::ShadowInk::Opaque(rgb) => rgb,
+            crate::contracts::ShadowInk::Translucent { colour, alpha } => {
+                colour.over(alpha, style.drawn_surface)
+            }
+        };
+        Some(crate::contracts::TextShadow {
+            dx: dx.get(),
+            dy: dy.get(),
+            colour: style.fade.ink(colour),
+        })
+    }
+
+    fn settle_tracking(&mut self, style: &mut ComputedStyle) -> crate::contracts::Tracking {
+        let mut points = [0.0_f32; 2];
+        for (slot, (name, spacing)) in points.iter_mut().zip([
+            ("letter-spacing", style.letter_spacing),
+            ("word-spacing", style.word_spacing),
+        ]) {
+            let (limited, changed) = match spacing.resolve(style.font_size) {
+                Ok(length) => crate::contracts::Tracking::limit(length.get(), style.font_size),
+                Err(_) => (0.0, true),
+            };
+            if changed {
+                self.diagnostics.translated.record(&format!(
+                    "{name}: limited to between -0.1em and 10em of the font size"
+                ));
+            }
+            *slot = limited;
+        }
+        let [letter, word] = points;
+        style.letter_spacing = crate::contracts::Spacing::points(letter);
+        style.word_spacing = crate::contracts::Spacing::points(word);
+        crate::contracts::Tracking::try_new(letter, word).unwrap_or_default()
     }
 
     fn refuse_unapplied_percent_column_gap(&mut self, style: &mut ComputedStyle) {
@@ -534,7 +819,12 @@ impl<'a> Walk<'a> {
                         .names
                         .iter()
                         .any(|name| crate::svg::names_the_drawing(name, below_root))
-                    && crate::selector::match_specificity(&rule.selectors, node).is_some()
+                    && crate::selector::match_specificity(
+                        &rule.selectors,
+                        node,
+                        crate::selector::Subject::Element,
+                    )
+                    .is_some()
             })
     }
 
@@ -564,11 +854,23 @@ impl<'a> Walk<'a> {
         style: &ComputedStyle,
         link: Option<&crate::contracts::LinkTarget>,
     ) -> Vec<StyledNode> {
-        node.children
-            .borrow()
-            .iter()
-            .filter(|child| !child.tag().is_some_and(|tag| NON_RENDERED.contains(&tag)))
-            .filter_map(|child| self.style_node(child, style, link.cloned()))
+        let mark = self.counters.enter();
+        let before = self.generated(node, crate::selector::PseudoElement::Before, style, link);
+        let mut styled: Vec<StyledNode> = before.into_iter().collect();
+        styled.extend(
+            node.children
+                .borrow()
+                .iter()
+                .filter(|child| !child.tag().is_some_and(|tag| NON_RENDERED.contains(&tag)))
+                .filter_map(|child| self.style_node(child, style, link.cloned()))
+                .flat_map(super::small_caps::split),
+        );
+        styled.extend(self.generated(node, crate::selector::PseudoElement::After, style, link));
+        self.counters.leave(mark);
+
+        styled
+            .into_iter()
+            .flat_map(super::contents::replaced)
             .collect()
     }
 
@@ -608,31 +910,10 @@ impl<'a> Walk<'a> {
     }
 }
 
-fn list_of(
-    node: &std::rc::Rc<Node>,
-    marker: crate::contracts::ListStyleType,
-    position: crate::contracts::ListPosition,
-    image: crate::contracts::ListImage,
-    display: SpecifiedDisplay,
-) -> crate::contracts::ListStyle {
-    let number = |tag: &str, name: &str| {
-        (node.tag() == Some(tag))
-            .then(|| node.attr(name))
-            .flatten()
-            .and_then(|raw| crate::list_markers::html_integer(&raw))
-    };
-    crate::contracts::ListStyle {
-        marker,
-        image,
-        position,
-        item: matches!(display, SpecifiedDisplay::ListItem) && node.tag().is_some(),
-        start: number("ol", "start"),
-        value: number("li", "value"),
-        reversed: node.tag() == Some("ol") && node.attr("reversed").is_some(),
-    }
-}
-
-fn block_in_flow(display: crate::contracts::Display, parent: crate::contracts::Display) -> bool {
+pub(super) fn block_in_flow(
+    display: crate::contracts::Display,
+    parent: crate::contracts::Display,
+) -> bool {
     use crate::contracts::Display;
     display == Display::Block
         && !matches!(
@@ -646,16 +927,6 @@ fn block_in_flow(display: crate::contracts::Display, parent: crate::contracts::D
                 | Display::ColumnGroup
                 | Display::Column
         )
-}
-
-const fn side_name(edge: crate::contracts::PageEdge) -> &'static str {
-    use crate::contracts::PageEdge;
-    match edge {
-        PageEdge::Top => "margin-top",
-        PageEdge::Right => "margin-right",
-        PageEdge::Bottom => "margin-bottom",
-        PageEdge::Left => "margin-left",
-    }
 }
 
 fn report_list_attributes(node: &std::rc::Rc<Node>, diagnostics: &mut Diagnostics) {
@@ -714,6 +985,9 @@ fn report_unimplemented_attributes(
         if hint_rules == crate::contracts::PresentationalHintRules::Admitted
             && hints::honours(node, name, widths)
         {
+            if let Some(said) = hints::drawn_differently(node, name) {
+                diagnostics.translated.record(said);
+            }
             continue;
         }
         if node.attr(name).is_some() {

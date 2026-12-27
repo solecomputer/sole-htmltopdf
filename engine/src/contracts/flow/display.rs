@@ -16,6 +16,9 @@ pub enum DisplayItem {
         clip: Option<PdfBand>,
 
         continued: bool,
+
+        letter_spacing: f32,
+        word_spacing: f32,
     },
 
     Image {
@@ -24,6 +27,8 @@ pub enum DisplayItem {
         y: Length,
         width: Length,
         height: Length,
+
+        opacity: crate::contracts::Opacity,
     },
 
     Vector {
@@ -32,6 +37,8 @@ pub enum DisplayItem {
         y: Length,
         width: Length,
         height: Length,
+
+        opacity: crate::contracts::Opacity,
     },
 
     Rect {
@@ -39,6 +46,23 @@ pub enum DisplayItem {
         y: Length,
         width: Length,
         height: Length,
+        colour: Rgb,
+    },
+
+    RoundedFill {
+        outline: RoundedOutline,
+        colour: Rgb,
+    },
+
+    RoundedRing {
+        outer: RoundedOutline,
+        inner: RoundedOutline,
+        colour: Rgb,
+    },
+
+    Shadow {
+        hole: RoundedOutline,
+        layers: Vec<(RoundedOutline, crate::contracts::Opacity)>,
         colour: Rgb,
     },
 
@@ -55,6 +79,16 @@ pub enum DisplayItem {
         colour: Rgb,
         clip: Option<PdfBand>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct RoundedOutline {
+    pub x: Length,
+    pub y: Length,
+    pub width: Length,
+    pub height: Length,
+    pub radii: [(Length, Length); 4],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

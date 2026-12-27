@@ -1,6 +1,8 @@
 use super::Error;
 use std::fmt;
 
+pub(crate) const POINTS_PER_PIXEL: f32 = 0.75;
+
 fn mm_to_points(mm: f32) -> f32 {
     mm * 72.0 / 25.4
 }
@@ -38,24 +40,57 @@ impl fmt::Display for Length {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-pub struct FontSize(f32);
+pub struct FontSize {
+    size: f32,
+
+    root: f32,
+}
 
 impl FontSize {
-    pub const FURNITURE_DEFAULT: Self = Self(12.0);
+    pub const FURNITURE_DEFAULT: Self = Self {
+        size: 12.0,
+        root: 12.0,
+    };
 
     pub fn try_new(value: f32) -> Result<Self, Error> {
         if value.is_finite() && value > 0.0 && value <= crate::css::MAX_LENGTH_POINTS {
-            Ok(Self(value))
+            Ok(Self {
+                size: value,
+                root: value,
+            })
         } else {
             Err(Error::InvalidFontSize { value })
         }
     }
 
-    pub const DEFAULT: Self = Self(12.0);
+    pub const DEFAULT: Self = Self {
+        size: 12.0,
+        root: 12.0,
+    };
 
     #[must_use]
     pub const fn get(self) -> f32 {
-        self.0
+        self.size
+    }
+
+    #[must_use]
+    pub(crate) const fn root(self) -> f32 {
+        self.root
+    }
+
+    pub(crate) fn with_size(self, value: f32) -> Result<Self, Error> {
+        Ok(Self {
+            root: self.root,
+            ..Self::try_new(value)?
+        })
+    }
+
+    #[must_use]
+    pub(crate) const fn rooted_here(self) -> Self {
+        Self {
+            size: self.size,
+            root: self.size,
+        }
     }
 }
 

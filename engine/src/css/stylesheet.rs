@@ -23,6 +23,7 @@ pub(crate) fn parse_sheet(source: &str, context: &StylesheetContext) -> Sheet {
     let mut stack: Vec<Frame> = vec![Frame {
         rest: source.as_ref(),
         admitted: true,
+        sheet_qualified: context.sheet_qualified(),
     }];
 
     while let Some(frame) = stack.last_mut() {
@@ -62,6 +63,7 @@ pub(crate) fn parse_sheet(source: &str, context: &StylesheetContext) -> Sheet {
         let cleaned = without_comments(raw_prelude);
         let prelude = cleaned.trim();
         let admitted = frame.admitted;
+        let sheet_qualified = frame.sheet_qualified;
         frame.rest = rest;
 
         if prelude.starts_with('@') {
@@ -101,7 +103,7 @@ pub(crate) fn parse_sheet(source: &str, context: &StylesheetContext) -> Sheet {
                 if !admitted {
                     continue;
                 }
-                append_page(&mut sheet, &without_comments(block));
+                append_page(&mut sheet, &without_comments(block), sheet_qualified);
                 continue;
             }
             if is_page_selector(name) {
@@ -131,13 +133,17 @@ pub(crate) fn parse_sheet(source: &str, context: &StylesheetContext) -> Sheet {
                     .then_some(Cow::Borrowed(list)),
             };
             if let Some(list) = media_list {
-                let inner = admitted
-                    && super::media::admits(
+                let admission = if admitted {
+                    super::media::admits(
                         list.as_ref(),
                         medium,
                         &mut sheet.media_unsupported,
                         &mut sheet.media_malformed,
-                    ) == super::media::Admits::Yes;
+                    )
+                } else {
+                    super::media::Admits::No
+                };
+                let inner = admission != super::media::Admits::No;
 
                 if origin == Origin::User && !inner {
                     continue;
@@ -148,6 +154,21 @@ pub(crate) fn parse_sheet(source: &str, context: &StylesheetContext) -> Sheet {
                 }
                 stack.push(Frame {
                     rest: block,
+                    sheet_qualified: sheet_qualified || admission == super::media::Admits::BySheet,
+                    admitted: inner,
+                });
+                continue;
+            }
+
+            if head.eq_ignore_ascii_case("supports") && origin != Origin::User {
+                let inner = admitted && super::supports::holds(list, box_widths);
+                if stack.len() >= MAX_GROUPING_DEPTH {
+                    sheet.media_too_deep = sheet.media_too_deep.saturating_add(1);
+                    continue;
+                }
+                stack.push(Frame {
+                    rest: block,
+                    sheet_qualified,
                     admitted: inner,
                 });
                 continue;
@@ -385,8 +406,12 @@ fn append_font_face(sheet: &mut Sheet, block: &str) {
     }
 }
 
-fn append_page(sheet: &mut Sheet, block: &str) {
-    let rules = super::page::parse_page_block(block);
+fn append_page(sheet: &mut Sheet, block: &str, sheet_qualified: bool) {
+    let mut rules = super::page::parse_page_block(block);
+
+    if sheet_qualified && rules.author.size().is_some() {
+        rules.author = rules.author.without_size();
+    }
 
     super::page::merge_furniture(&mut sheet.page.furniture, rules.furniture);
     sheet.page.author.merge(rules.author);
@@ -442,6 +467,7 @@ fn is_page_selector(name: &str) -> bool {
 }
 
 struct Frame<'a> {
+    sheet_qualified: bool,
     rest: &'a str,
     admitted: bool,
 }

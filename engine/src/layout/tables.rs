@@ -1,6 +1,7 @@
 mod contracts;
 mod core;
 mod declared_height;
+mod fixed;
 mod gather;
 mod grid;
 mod rows;

@@ -67,45 +67,45 @@ pub(crate) fn stamp(
 
     let mut pages_with_overlap = 0_usize;
     let mut refusals: Vec<Refusal> = Vec::new();
+
+    let mut beyond = BorderTally::default();
+    let mut lost = BorderTally::default();
     for index in 0..total {
         let dressing = dressings.for_index(index);
-        let (furniture, frame) = (&dressing.furniture, &dressing.frame);
 
         let facts =
             PageFacts::of_span(pages, span, index, document).ok_or(Error::InvalidPageSpan)?;
         let mut placed = Vec::new();
-        let mut overlaps = 0_usize;
 
-        for (band, rect, edge) in [
-            (furniture.top.as_ref(), &frame.header, Edge::Top),
-            (furniture.bottom.as_ref(), &frame.footer, Edge::Bottom),
-        ] {
-            if let Some(band) = band.filter(|band| fits(band, rect)) {
-                place(
-                    band,
-                    subdocuments,
-                    &BandContext {
-                        rect,
-                        edge,
-                        usable,
-                        facts: &facts,
-                        bindings,
-                    },
-                    &mut placed,
-                    &mut overlaps,
-                    &mut refusals,
-                    warnings,
-                )?;
-            }
-        }
+        let mut under = Vec::new();
+        let mut page_beyond = BorderTally::default();
+        let mut page_lost = BorderTally::default();
+        let overlaps = place_page_bands(
+            dressing,
+            subdocuments,
+            (usable, &facts, bindings),
+            &mut Placement {
+                out: &mut placed,
+                under: &mut under,
+                beyond: &mut page_beyond,
+                lost: &mut page_lost,
+            },
+            &mut refusals,
+            warnings,
+        )?;
+        beyond = beyond.most(page_beyond);
+        lost = lost.most(page_lost);
         if let Some(page) = pages.pages.get_mut(index) {
-            page.furniture = placed;
+            under.extend(placed);
+            page.furniture = under;
         }
         if overlaps > 0 {
             pages_with_overlap = pages_with_overlap.saturating_add(1);
         }
     }
     report_refusals(refusals, warnings);
+    report_borders(beyond, "borders beyond the band", warnings);
+    report_borders(lost, "borders", warnings);
 
     for (_, dressing) in dressings.distinct() {
         let sharing = dressings.classes_sharing(dressing);
@@ -192,13 +192,126 @@ struct BandContext<'a> {
     usable: crate::contracts::UsableHeight,
     facts: &'a PageFacts,
     bindings: &'a [(String, String)],
+
+    rule_clearance: f32,
 }
+
+impl BandContext<'_> {
+    fn bottom_clearance(&self) -> f32 {
+        match self.edge {
+            Edge::Top => self.rule_clearance,
+            Edge::Bottom => 0.0,
+        }
+    }
+
+    fn raise_for(&self, ink_top: f32, ink_bottom: f32) -> (f32, Option<f32>) {
+        if ink_top > ink_bottom {
+            return (0.0, None);
+        }
+        let height = self.rect.height.get();
+        match vertical_fit_clear(ink_top, ink_bottom, height, self.bottom_clearance()) {
+            VerticalFit::Raised(raise) => (raise, None),
+            VerticalFit::TooTall(needed) => (0.0, Some(needed)),
+        }
+    }
+}
+
+const RULE_GAP_EM: f32 = 0.15;
+
+fn rule_clearance(band: &MarginBand) -> f32 {
+    band.rule.map_or(0.0, |rule| {
+        rule.thickness.get() + RULE_GAP_EM * band.font_size.get()
+    })
+}
+
+struct Placement<'a> {
+    out: &'a mut Vec<PlacedFurniture>,
+    under: &'a mut Vec<PlacedFurniture>,
+    beyond: &'a mut BorderTally,
+    lost: &'a mut BorderTally,
+}
+
+fn place_page_bands(
+    dressing: &Dressing,
+    subdocuments: &crate::contracts::Subdocuments,
+    (usable, facts, bindings): (
+        crate::contracts::UsableHeight,
+        &PageFacts,
+        &[(String, String)],
+    ),
+    placement: &mut Placement<'_>,
+    refusals: &mut Vec<Refusal>,
+    warnings: &mut Vec<crate::contracts::Warning>,
+) -> Result<usize, Error> {
+    let (furniture, frame) = (&dressing.furniture, &dressing.frame);
+    let mut overlaps = 0_usize;
+    for (band, rect, edge) in [
+        (furniture.top.as_ref(), &frame.header, Edge::Top),
+        (furniture.bottom.as_ref(), &frame.footer, Edge::Bottom),
+    ] {
+        if let Some(band) = band.filter(|band| fits(band, rect)) {
+            place(
+                band,
+                subdocuments,
+                &BandContext {
+                    rect,
+                    edge,
+                    usable,
+                    facts,
+                    bindings,
+                    rule_clearance: rule_clearance(band),
+                },
+                placement,
+                &mut overlaps,
+                refusals,
+                warnings,
+            )?;
+        }
+    }
+    Ok(overlaps)
+}
+
+fn report_borders(
+    tally: BorderTally,
+    kind: &'static str,
+    warnings: &mut Vec<crate::contracts::Warning>,
+) {
+    for (band, count) in [("top", tally.top), ("bottom", tally.bottom)] {
+        if count > 0 {
+            warnings.push(crate::contracts::Warning::FurnitureInkNotDrawn { band, kind, count });
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct BorderTally {
+    top: usize,
+    bottom: usize,
+}
+
+impl BorderTally {
+    fn most(self, other: Self) -> Self {
+        Self {
+            top: self.top.max(other.top),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    fn add(&mut self, edge: Edge, count: usize) {
+        match edge {
+            Edge::Top => self.top = self.top.saturating_add(count),
+            Edge::Bottom => self.bottom = self.bottom.saturating_add(count),
+        }
+    }
+}
+
+const EDGE_TOLERANCE: f32 = 0.01;
 
 fn place(
     band: &MarginBand,
     subdocuments: &crate::contracts::Subdocuments,
     context: &BandContext<'_>,
-    out: &mut Vec<PlacedFurniture>,
+    placement: &mut Placement<'_>,
     overlaps: &mut usize,
     refusals: &mut Vec<Refusal>,
     warnings: &mut Vec<crate::contracts::Warning>,
@@ -209,14 +322,22 @@ fn place(
     let size = band.font_size.get();
     let line_height = size * 1.2;
 
-    let baseline = rect.baseline_for(edge, band.placement, band.face, size, line_height);
+    let hugging = rect.baseline_for(edge, band.placement, band.face, size, line_height);
+
+    let slack = (rect.height.get() - ink_height(band)).max(0.0);
+    let away = context.rule_clearance.min(slack);
+    let baseline = match (edge, band.placement) {
+        (Edge::Top, crate::contracts::VerticalPlacement::InnerEdge) => hugging - away,
+        (Edge::Bottom, crate::contracts::VerticalPlacement::InnerEdge) => hugging + away,
+        (_, crate::contracts::VerticalPlacement::Centred) => hugging,
+    };
 
     if let Some(rule) = band.rule {
         let y = match edge {
             Edge::Top => rect.y.get() + rect.height.get() - rule.thickness.get(),
             Edge::Bottom => rect.y.get(),
         };
-        out.push(PlacedFurniture::Rule {
+        placement.out.push(PlacedFurniture::Rule {
             x: rect.x,
             y: Length::try_new(y, "a furniture rule's top edge")?,
             width: rect.width,
@@ -235,7 +356,7 @@ fn place(
                     *id,
                     subdocuments,
                     context,
-                    out,
+                    placement,
                     &mut spans,
                     refusals,
                     warnings,
@@ -260,7 +381,7 @@ fn place(
             left: x,
             right: x + width,
         });
-        out.push(PlacedFurniture::Text {
+        placement.out.push(PlacedFurniture::Text {
             text,
             x: Length::try_new(x, "a furniture slot's left edge")?,
             baseline: Length::try_new(baseline, "a furniture slot's baseline")?,
@@ -268,6 +389,8 @@ fn place(
             face: band.face,
             positioned: None,
             colour: band.colour,
+
+            tracking: crate::contracts::Tracking::NONE,
         });
     }
 
@@ -458,11 +581,58 @@ fn stamp_tree(
     }
 }
 
+fn place_borders(
+    column: &crate::contracts::FragmentTree,
+    rect: &crate::contracts::FrameRect,
+    edge: Edge,
+    raise: f32,
+    placement: &mut Placement<'_>,
+) {
+    placement.lost.add(
+        edge,
+        column
+            .borders_on_rows
+            .saturating_add(column.borders_not_enclosing)
+            .saturating_add(column.columns.borders),
+    );
+    for paint in &column.decorations {
+        let decoration = match paint {
+            crate::layout::BoxPaint::Border(decoration) => decoration,
+
+            crate::layout::BoxPaint::Fill(_)
+            | crate::layout::BoxPaint::Outline(_)
+            | crate::layout::BoxPaint::OutlineLost
+            | crate::layout::BoxPaint::Shadow(_)
+            | crate::layout::BoxPaint::ShadowLost(_) => continue,
+        };
+        let sides = crate::layout::sides_of(decoration);
+        let inside = sides.iter().all(|side| {
+            side.x >= -EDGE_TOLERANCE
+                && side.x + side.width <= rect.width.get() + EDGE_TOLERANCE
+                && side.y - raise >= -EDGE_TOLERANCE
+                && side.y - raise + side.height <= rect.height.get() + EDGE_TOLERANCE
+        });
+        if !inside {
+            placement.beyond.add(edge, 1);
+            continue;
+        }
+        placement
+            .under
+            .extend(sides.iter().map(|side| PlacedFurniture::Rule {
+                x: crate::contracts::Length::from_finite(rect.x.get() + side.x),
+                y: crate::contracts::Length::from_finite(rect.y.get() + side.y - raise),
+                width: crate::contracts::Length::from_finite(side.width),
+                height: crate::contracts::Length::from_finite(side.height),
+                colour: side.colour,
+            }));
+    }
+}
+
 fn place_subdocument(
     id: crate::contracts::SubdocumentId,
     subdocuments: &crate::contracts::Subdocuments,
     context: &BandContext<'_>,
-    out: &mut Vec<PlacedFurniture>,
+    placement: &mut Placement<'_>,
     spans: &mut Vec<Ink>,
     refusals: &mut Vec<Refusal>,
     warnings: &mut Vec<crate::contracts::Warning>,
@@ -494,17 +664,11 @@ fn place_subdocument(
     let (ink_top, ink_bottom) = vertical_ink(column.units.fragments());
     let mut widest = 0.0_f32;
     for fragment in column.units.fragments() {
-        let width = fragment.positioned.as_ref().map_or_else(
-            || crate::reader_text::measure(fragment.face, &fragment.text, fragment.font_size.get()),
-            |run| run.advance,
-        );
+        let width = fragment_width(fragment);
         widest = widest.max(fragment.x.get() + width);
     }
 
-    let (raise, too_tall) = match vertical_fit(ink_top, ink_bottom, rect.height.get()) {
-        VerticalFit::Raised(raise) => (raise, None),
-        VerticalFit::TooTall(needed) => (0.0, Some(needed)),
-    };
+    let (raise, too_tall) = context.raise_for(ink_top, ink_bottom);
     let overflow = if let Some(needed) = too_tall {
         Some((crate::contracts::Axis::Vertical, needed, rect.height.get()))
     } else if widest > rect.width.get() {
@@ -534,40 +698,41 @@ fn place_subdocument(
         return Ok(());
     }
 
+    place_borders(&column, rect, edge, raise, placement);
+
     for fragment in column.units.fragments() {
         if fragment.text.is_empty() {
             continue;
         }
 
         let left = rect.x.get() + fragment.x.get();
-        let width =
-            crate::reader_text::measure(fragment.face, &fragment.text, fragment.font_size.get());
+        let width = fragment_width(fragment);
         let baseline = rect.y.get() + fragment.y.get() - raise;
-        spans.push(Ink {
-            top: baseline - fragment.font_size.get(),
-            bottom: baseline,
-            left,
-            right: left + width,
-        });
+
+        if fragment.painted {
+            spans.push(Ink {
+                top: baseline - fragment.font_size.get(),
+                bottom: baseline,
+                left,
+                right: left + width,
+            });
+        }
         let size = fragment.font_size.get();
         let rules = fragment.rules.as_ref();
 
-        out.extend(
+        placement.out.extend(
             rules
                 .and_then(|rules| rules.behind(size))
                 .map(|strip| rule_furniture(left, baseline, strip)),
         );
-        out.push(PlacedFurniture::Text {
-            text: fragment.text.clone(),
-            x: crate::contracts::Length::from_finite(rect.x.get() + fragment.x.get()),
-            baseline: crate::contracts::Length::from_finite(baseline),
-            font_size: fragment.font_size,
-            face: fragment.face,
-            positioned: fragment.positioned.clone(),
-            colour: fragment.colour,
-        });
-        if let Some(rules) = rules {
-            out.extend(
+        placement.out.extend(
+            fragment
+                .painted
+                .then(|| text_furniture(fragment, rect.x.get(), baseline)),
+        );
+
+        if let Some(rules) = rules.filter(|_| fragment.painted) {
+            placement.out.extend(
                 rules
                     .marks(size)
                     .map(|mark| decoration_furniture(mark, left, baseline)),
@@ -575,6 +740,33 @@ fn place_subdocument(
         }
     }
     Ok(())
+}
+
+fn fragment_width(fragment: &crate::contracts::FlowFragment) -> f32 {
+    fragment.positioned.as_ref().map_or_else(
+        || {
+            crate::reader_text::measure(fragment.face, &fragment.text, fragment.font_size.get())
+                + fragment.tracking.extra(&fragment.text)
+        },
+        |run| run.advance,
+    )
+}
+
+fn text_furniture(
+    fragment: &crate::contracts::FlowFragment,
+    origin: f32,
+    baseline: f32,
+) -> PlacedFurniture {
+    PlacedFurniture::Text {
+        text: fragment.text.clone(),
+        x: crate::contracts::Length::from_finite(origin + fragment.x.get()),
+        baseline: crate::contracts::Length::from_finite(baseline),
+        font_size: fragment.font_size,
+        face: fragment.face,
+        positioned: fragment.positioned.clone(),
+        colour: fragment.colour,
+        tracking: fragment.tracking,
+    }
 }
 
 fn rule_furniture(left: f32, baseline: f32, strip: crate::contracts::Strip) -> PlacedFurniture {
@@ -641,6 +833,20 @@ fn vertical_fit(top: f32, bottom: f32, available: f32) -> VerticalFit {
         VerticalFit::Raised(excess)
     } else {
         VerticalFit::TooTall(bottom - top.max(0.0))
+    }
+}
+
+fn vertical_fit_clear(top: f32, bottom: f32, available: f32, clearance: f32) -> VerticalFit {
+    let excess = bottom - (available - clearance);
+    if excess <= 0.0 {
+        VerticalFit::Raised(0.0)
+    } else if excess <= top {
+        VerticalFit::Raised(excess)
+    } else {
+        match vertical_fit(top, bottom, available) {
+            VerticalFit::Raised(_) => VerticalFit::Raised(top.max(0.0)),
+            tall @ VerticalFit::TooTall(_) => tall,
+        }
     }
 }
 

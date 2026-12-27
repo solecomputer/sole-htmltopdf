@@ -42,6 +42,21 @@ impl Node {
         })
     }
 
+    pub(crate) fn generated_span(origin: &Rc<Node>, text: String) -> Rc<Node> {
+        let span = Self::new(NodeKind::Element {
+            name: QualName::new(None, html5ever::ns!(html), html5ever::local_name!("span")),
+            attrs: RefCell::new(Vec::new()),
+        });
+        *span.parent.borrow_mut() = Rc::downgrade(origin);
+        let depth = origin.depth.get().saturating_add(1);
+        span.depth.set(depth);
+        let body = Self::new(NodeKind::Text(RefCell::new(text)));
+        *body.parent.borrow_mut() = Rc::downgrade(&span);
+        body.depth.set(depth.saturating_add(1));
+        span.children.borrow_mut().push(body);
+        span
+    }
+
     pub(crate) fn parent_node(&self) -> Option<Rc<Node>> {
         self.parent.borrow().upgrade()
     }
@@ -89,6 +104,20 @@ impl Node {
         drop(children);
         *node.parent.borrow_mut() = Weak::new();
         Some(index)
+    }
+
+    pub(crate) fn attr_len(&self, wanted: &str) -> usize {
+        match &self.kind {
+            NodeKind::Element { attrs, .. } => attrs
+                .borrow()
+                .iter()
+                .find(|(name, _)| name == wanted)
+                .map_or(0, |(_, value)| value.len()),
+            NodeKind::Document
+            | NodeKind::Doctype { .. }
+            | NodeKind::Text(_)
+            | NodeKind::Comment => 0,
+        }
     }
 
     pub(crate) fn attr(&self, wanted: &str) -> Option<String> {

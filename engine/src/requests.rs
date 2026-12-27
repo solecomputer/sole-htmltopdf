@@ -117,7 +117,7 @@ pub(crate) fn resolve_linked_texts_budgeted(
             SheetRef::Linked { href, media } => Some((
                 href,
                 media.as_deref().is_none_or(|list| {
-                    crate::css::media_admits_quietly(list, medium) == crate::css::MediaAdmits::Yes
+                    crate::css::media_admits_quietly(list, medium) != crate::css::MediaAdmits::No
                 }),
             )),
             SheetRef::Inline { .. } => None,

@@ -33,7 +33,7 @@ pub(crate) fn shade_columns(
         }
         let spans = grid_spans(&row.cells);
         for (cell, place) in row.cells.iter_mut().zip(spans) {
-            if cell.surface != row_surface || place.columns() != 1 {
+            if cell.surface != row_surface || cell.surface_declared || place.columns() != 1 {
                 continue;
             }
             let Some(column) = columns.get(place.start()) else {
@@ -288,6 +288,7 @@ fn flush_anonymous(run: &mut Vec<BoxNode>, cells: &mut Vec<BoxNode>) {
         declared_cell_height: None,
         column_span: crate::contracts::ColumnSpan::ONE,
         declared_table_height: None,
+        caption_side: None,
         page_breaks: crate::contracts::PageBreaks::default(),
         marker: None,
         flex_container: crate::contracts::BoxFlexContainer::default(),
@@ -299,25 +300,36 @@ fn flush_anonymous(run: &mut Vec<BoxNode>, cells: &mut Vec<BoxNode>) {
         font_size: first.font_size,
         margin: crate::contracts::Edges::zero(),
         padding: crate::contracts::Edges::zero(),
+        min_height: 0.0,
+        picture_style: crate::contracts::PictureStyle::default(),
         line_height: first.line_height,
+        text_indent: first.text_indent,
 
         column_count: None,
         column_width: None,
         column_gap: first.column_gap,
+        column_rule: None,
+        outline: None,
+        shadows: Vec::new(),
         authored_face: first.authored_face.clone(),
 
         colour: first.colour,
 
         marks: crate::contracts::TextMarks::default(),
         white_space: crate::contracts::WhiteSpace::Normal,
+        tab_size: crate::contracts::TabSize::INITIAL,
+        word_wrap: crate::contracts::WordWrap::Normal,
         max_width: crate::contracts::Width::Auto,
         min_width: crate::contracts::Width::Auto,
+        border_radius: crate::contracts::RadiusSpec::SQUARE,
         table: first.table,
         surface: first.surface,
+        surface_declared: false,
         paints: first.paints,
         width: crate::contracts::Width::Auto,
         display: Display::Cell,
         text_align: first.text_align,
+        text_align_last: first.text_align_last,
         face: first.face,
         children,
     });

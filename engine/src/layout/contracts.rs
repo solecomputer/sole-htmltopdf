@@ -1,5 +1,46 @@
 use crate::contracts::{BorderEdges, Error, FlowUnits, Length};
 
+#[derive(Default)]
+pub(crate) struct ScratchTallies {
+    units: FlowUnits,
+    escaped: Escapes,
+    overrun: LineOverruns,
+    refitted: (usize, f32),
+    limited: crate::contracts::ShortestLimits,
+    decorations: Vec<crate::layout::BoxPaint>,
+    ignored_borders: usize,
+    columns: ColumnLosses,
+    unmeasured_baselines: usize,
+    not_enclosing: usize,
+    trimmed_leading: (usize, f32),
+}
+
+impl ScratchTallies {
+    pub(crate) fn sink(
+        &mut self,
+        usable: crate::contracts::UsableHeight,
+        sheet: crate::contracts::UsableWidth,
+    ) -> Sink<'_> {
+        Sink {
+            units: &mut self.units,
+            usable,
+            sheet,
+            measuring: true,
+            escaped: &mut self.escaped,
+            overrun: &mut self.overrun,
+            refitted: &mut self.refitted,
+            limited: &mut self.limited,
+            breaks: None,
+            decorations: &mut self.decorations,
+            ignored_borders: &mut self.ignored_borders,
+            columns: &mut self.columns,
+            unmeasured_baselines: &mut self.unmeasured_baselines,
+            not_enclosing: &mut self.not_enclosing,
+            trimmed_leading: &mut self.trimmed_leading,
+        }
+    }
+}
+
 pub(crate) struct Sink<'a> {
     pub(crate) units: &'a mut FlowUnits,
 
@@ -141,6 +182,8 @@ pub(crate) struct Decoration {
     border: BorderEdges,
 
     members: Vec<usize>,
+
+    rounded: Option<RoundedBox>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -152,9 +195,61 @@ pub(crate) struct Backdrop {
     colour: crate::contracts::Rgb,
 
     members: Vec<usize>,
+
+    rounded: Option<RoundedBox>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RoundedBox {
+    id: usize,
+    radii: crate::contracts::UsedRadii,
+    top: f32,
+    bottom: f32,
+}
+
+impl RoundedBox {
+    pub(crate) fn new(
+        id: usize,
+        radii: crate::contracts::UsedRadii,
+        top: f32,
+        bottom: f32,
+    ) -> Self {
+        Self {
+            id,
+            radii,
+            top,
+            bottom,
+        }
+    }
+
+    pub(crate) fn id(&self) -> usize {
+        self.id
+    }
+
+    pub(crate) fn radii(&self) -> crate::contracts::UsedRadii {
+        self.radii
+    }
+
+    pub(crate) fn sits_in(&self, window_top: f32, next_top: Option<f32>, floor: f32) -> bool {
+        self.top >= window_top - COORDINATE_TOLERANCE
+            && self.bottom <= floor + COORDINATE_TOLERANCE
+            && next_top.is_none_or(|next| self.bottom <= next + COORDINATE_TOLERANCE)
+    }
 }
 
 impl Backdrop {
+    #[must_use]
+    pub(crate) fn rounded_as(self, rounded: RoundedBox) -> Self {
+        Self {
+            rounded: Some(rounded),
+            ..self
+        }
+    }
+
+    pub(crate) fn rounded(&self) -> Option<RoundedBox> {
+        self.rounded
+    }
+
     pub(crate) fn new(
         top: Length,
         bottom: Length,
@@ -174,6 +269,7 @@ impl Backdrop {
             width,
             colour,
             members,
+            rounded: None,
         })
     }
 
@@ -213,6 +309,8 @@ impl Backdrop {
             width: self.width,
             colour: self.colour,
             members: members.to_vec(),
+
+            rounded: None,
         })
     }
 }
@@ -222,6 +320,14 @@ pub(crate) enum BoxPaint {
     Border(Decoration),
 
     Fill(Backdrop),
+
+    Outline(super::box_outline::OutlineRecord),
+
+    OutlineLost,
+
+    Shadow(super::box_shadow::ShadowRecord),
+
+    ShadowLost(usize),
 }
 
 impl BoxPaint {
@@ -230,6 +336,24 @@ impl BoxPaint {
         match self {
             Self::Border(decoration) => decoration.members(),
             Self::Fill(backdrop) => backdrop.members(),
+            Self::Outline(record) => record.members(),
+            Self::OutlineLost | Self::ShadowLost(_) => &[],
+            Self::Shadow(record) => record.members(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn vertical(&self) -> Option<(f32, f32)> {
+        match self {
+            Self::Border(decoration) => Some((
+                decoration.top().get(),
+                decoration.top().get() + decoration.height().get(),
+            )),
+            Self::Fill(backdrop) => Some((
+                backdrop.top().get(),
+                backdrop.top().get() + backdrop.height().get(),
+            )),
+            Self::Outline(_) | Self::OutlineLost | Self::Shadow(_) | Self::ShadowLost(_) => None,
         }
     }
 
@@ -244,6 +368,24 @@ impl BoxPaint {
                 decoration.rebased(offset, members, units).map(Self::Border)
             }
             Self::Fill(backdrop) => backdrop.rebased(offset, members).map(Self::Fill),
+
+            Self::Outline(record) => match record.rebased(offset, members, units) {
+                Ok(moved) => Ok(Self::Outline(moved)),
+                Err(Error::DecorationExtentDisagreesWithMembers { .. }) => Ok(Self::OutlineLost),
+                Err(other) => Err(other),
+            },
+            Self::OutlineLost => Ok(Self::OutlineLost),
+            Self::Shadow(record) => {
+                let cast = record.shadows().len();
+                match record.rebased(offset, members, units) {
+                    Ok(moved) => Ok(Self::Shadow(moved)),
+                    Err(Error::DecorationExtentDisagreesWithMembers { .. }) => {
+                        Ok(Self::ShadowLost(cast))
+                    }
+                    Err(other) => Err(other),
+                }
+            }
+            Self::ShadowLost(count) => Ok(Self::ShadowLost(count)),
         }
     }
 }
@@ -251,6 +393,18 @@ impl BoxPaint {
 const COORDINATE_TOLERANCE: f32 = 0.01;
 
 impl Decoration {
+    #[must_use]
+    pub(crate) fn rounded_as(self, rounded: RoundedBox) -> Self {
+        Self {
+            rounded: Some(rounded),
+            ..self
+        }
+    }
+
+    pub(crate) fn rounded(&self) -> Option<RoundedBox> {
+        self.rounded
+    }
+
     pub(crate) fn new(
         top: Option<Length>,
         bottom: Length,
@@ -306,6 +460,7 @@ impl Decoration {
             width,
             border,
             members,
+            rounded: None,
         })
     }
 
@@ -368,6 +523,7 @@ impl Decoration {
         Ok(Self {
             top,
             members: members.to_vec(),
+            rounded: None,
             ..self
         })
     }

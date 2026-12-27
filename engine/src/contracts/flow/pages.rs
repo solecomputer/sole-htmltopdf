@@ -20,6 +20,10 @@ pub struct PlacedFragment {
     pub colour: Rgb,
 
     pub(crate) rules: Option<crate::contracts::TextRules>,
+
+    pub(crate) painted: bool,
+
+    pub(crate) tracking: crate::contracts::Tracking,
 }
 
 #[derive(Debug, PartialEq)]
@@ -37,10 +41,14 @@ pub struct Page {
 
     pub(crate) anchors: Vec<PlacedAnchor>,
 
-    pub(crate) backdrops: Vec<PlacedRect>,
+    pub(crate) backdrops: Vec<PlacedFill>,
     pub(crate) bands: Vec<PlacedRect>,
 
     pub(crate) decorations: Vec<PlacedRect>,
+
+    pub(crate) rings: Vec<PlacedRing>,
+
+    pub(crate) shadows: Vec<PlacedShadow>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +75,7 @@ pub(crate) struct PlacedPicture {
     pub(crate) y: Length,
     pub(crate) width: Length,
     pub(crate) height: Length,
+    pub(crate) opacity: crate::contracts::Opacity,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +85,7 @@ pub(crate) struct PlacedVector {
     pub(crate) y: Length,
     pub(crate) width: Length,
     pub(crate) height: Length,
+    pub(crate) opacity: crate::contracts::Opacity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -86,6 +96,26 @@ pub(crate) struct PlacedRect {
     pub(crate) width: Length,
     pub(crate) height: Length,
     pub(crate) colour: Rgb,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PlacedFill {
+    pub(crate) rect: PlacedRect,
+    pub(crate) radii: Option<crate::contracts::UsedRadii>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PlacedShadow {
+    pub(crate) hole: PlacedFill,
+    pub(crate) layers: Vec<(PlacedFill, super::super::Opacity)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PlacedRing {
+    pub(crate) after: usize,
+    pub(crate) rect: PlacedRect,
+    pub(crate) radii: crate::contracts::UsedRadii,
+    pub(crate) width: Length,
 }
 
 #[derive(Debug, PartialEq)]

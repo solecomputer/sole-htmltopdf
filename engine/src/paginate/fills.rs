@@ -6,13 +6,18 @@ pub(super) fn attach_fills(
     pages: &mut [Page],
     page_anchor: &[f32],
     frames: ClassFrames,
+    rounded: &mut std::collections::BTreeSet<usize>,
 ) -> Result<(), Error> {
     let mut fills: Vec<(usize, &crate::layout::Backdrop)> = decorations
         .iter()
         .enumerate()
         .filter_map(|(index, paint)| match paint {
             crate::layout::BoxPaint::Fill(backdrop) => Some((index, backdrop)),
-            crate::layout::BoxPaint::Border(_) => None,
+            crate::layout::BoxPaint::Border(_)
+            | crate::layout::BoxPaint::Outline(_)
+            | crate::layout::BoxPaint::OutlineLost
+            | crate::layout::BoxPaint::Shadow(_)
+            | crate::layout::BoxPaint::ShadowLost(_) => None,
         })
         .collect();
     fills.sort_by(|(index_a, a), (index_b, b)| {
@@ -39,6 +44,7 @@ pub(super) fn attach_fills(
                     frame_top: frame.margin().top.get(),
                     usable_height: frame.usable_height().get(),
                 },
+                rounded,
             )?;
         }
     }
@@ -58,9 +64,10 @@ struct PageWindow {
 
 #[must_use = "a background piece that fails to place must be reported"]
 fn push_fill(
-    out: &mut Vec<PlacedRect>,
+    out: &mut Vec<crate::contracts::PlacedFill>,
     fill: &crate::layout::Backdrop,
     window: PageWindow,
+    rounded: &mut std::collections::BTreeSet<usize>,
 ) -> Result<(), Error> {
     let box_top = fill.top().get();
     let box_bottom = box_top + fill.height().get();
@@ -73,15 +80,79 @@ fn push_fill(
     if piece_bottom <= piece_top {
         return Ok(());
     }
-    out.push(PlacedRect {
-        x: fill.left(),
-        y: Length::try_new(
-            piece_top - window.top + window.frame_top,
-            "a backdrop piece's top",
-        )?,
-        width: fill.width(),
-        height: Length::try_new(piece_bottom - piece_top, "a backdrop piece's height")?,
-        colour: fill.colour(),
+
+    let radii = fill
+        .rounded()
+        .filter(|round| round.sits_in(window.top, window.next_top, page_floor))
+        .map(|round| {
+            rounded.insert(round.id());
+            round.radii()
+        });
+    out.push(crate::contracts::PlacedFill {
+        rect: PlacedRect {
+            x: fill.left(),
+            y: Length::try_new(
+                piece_top - window.top + window.frame_top,
+                "a backdrop piece's top",
+            )?,
+            width: fill.width(),
+            height: Length::try_new(piece_bottom - piece_top, "a backdrop piece's height")?,
+            colour: fill.colour(),
+        },
+        radii,
     });
     Ok(())
+}
+
+#[must_use = "a ring that fails to place must be reported"]
+pub(super) fn push_ring(
+    out: &mut Vec<crate::contracts::PlacedRing>,
+    decoration: &crate::layout::Decoration,
+    round: crate::layout::RoundedBox,
+    page_top: f32,
+    frame_top: f32,
+    after: usize,
+) -> Result<bool, Error> {
+    let crate::contracts::BorderSide::Solid { width, colour } = decoration.border().top else {
+        return Ok(false);
+    };
+    out.push(crate::contracts::PlacedRing {
+        after,
+        rect: PlacedRect {
+            x: decoration.left(),
+            y: Length::try_new(
+                decoration.top().get() - page_top + frame_top,
+                "a ring's top",
+            )?,
+            width: decoration.width(),
+            height: decoration.height(),
+            colour,
+        },
+        radii: round.radii(),
+        width,
+    });
+    Ok(true)
+}
+
+#[must_use = "a ring that fails to place must be reported"]
+pub(super) fn place_ring(
+    out: &mut Vec<crate::contracts::PlacedRing>,
+    decoration: &crate::layout::Decoration,
+    window: (f32, Option<f32>, f32),
+    frame_top: f32,
+    after: usize,
+) -> Result<Option<usize>, Error> {
+    let (anchor, next, floor) = window;
+    let Some(round) = decoration
+        .rounded()
+        .filter(|round| round.sits_in(anchor, next, floor))
+    else {
+        return Ok(None);
+    };
+    Ok(push_ring(out, decoration, round, anchor, frame_top, after)?.then_some(round.id()))
+}
+
+pub(super) fn square_warning(declared: usize, drawn: usize) -> Option<crate::contracts::Warning> {
+    let count = declared.saturating_sub(drawn);
+    (count > 0).then_some(crate::contracts::Warning::BorderRadiusNotDrawn { count })
 }

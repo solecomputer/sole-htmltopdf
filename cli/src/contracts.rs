@@ -244,7 +244,7 @@ impl std::fmt::Display for Notice {
             ),
             Self::BundleMemberMissing { member } => write!(
                 formatter,
-                "--quirks: {member} is part of the wkhtmltopdf 0.12.6 bundle \
+                "--emulation: {member} is part of the wkhtmltopdf 0.12.6 bundle \
                  but is not implemented in this version; it was not applied"
             ),
         }

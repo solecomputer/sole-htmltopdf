@@ -16,6 +16,8 @@ pub struct FragmentTree {
 
     pub(crate) borders_not_enclosing: usize,
 
+    pub(crate) radius_declared: usize,
+
     pub(crate) trimmed_leading: (usize, f32),
 
     pub(crate) escaped: crate::layout::Escapes,

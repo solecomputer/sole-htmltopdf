@@ -2,8 +2,8 @@ use super::blocks::{Collapse, place};
 use super::contracts::{Decoration, OwnBorder, Sink};
 use super::intrinsic_width::{Intrinsic, is_flex_item};
 use crate::contracts::{
-    BoxFlexBasis, BoxFlexContainer, BoxNode, Error, FlexAlign, FlexItemFlow, FlexJustify, FlowUnit,
-    FlowUnits, Length, Spacing, Width,
+    BoxFlexBasis, BoxFlexContainer, BoxNode, Error, FlexAlign, FlexItemFlow, FlexJustify, FlexWrap,
+    FlowUnit, FlowUnits, GridTracks, Length, Spacing, Width,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -173,14 +173,17 @@ struct LaidItem {
 struct StretchBox {
     band: crate::contracts::Band,
     border: crate::contracts::BorderEdges,
+
+    outline: Option<crate::contracts::BoxOutline>,
+
+    shadows: Vec<crate::contracts::UsedShadow>,
     left: f32,
     width: f32,
 }
 
 #[allow(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "row placement needs the container, containing block, flow cursor and output lanes; sizing, local layout and lossless lane consumption stay one paired operation"
+    reason = "row placement needs the container, containing block, flow cursor and output lanes"
 )]
 pub(super) fn place_row(
     mut children: Vec<BoxNode>,
@@ -192,13 +195,218 @@ pub(super) fn place_row(
     pending: &mut Collapse,
     sink: &mut Sink<'_>,
 ) -> Result<(), Error> {
+    match container.wrap {
+        FlexWrap::Nowrap => {
+            return place_line(
+                LineSizing::Flex,
+                children,
+                container,
+                band,
+                left,
+                available,
+                cursor,
+                pending,
+                sink,
+            );
+        }
+        FlexWrap::Grid(count) => {
+            children.retain(is_flex_item);
+            let gap = container.column_gap.resolve(available);
+            let count = column_count(count, available, gap, children.len());
+            if count == std::num::NonZeroU16::MIN {
+                return place_column(children, container, left, available, cursor, pending, sink);
+            }
+            let width = track_width(count, available, gap);
+            let columns = usize::from(count.get());
+            let mut cards = children.into_iter();
+            while !cards.as_slice().is_empty() {
+                let row: Vec<_> = cards.by_ref().take(columns).collect();
+                pending.flush_into(cursor);
+                if grid_row_fits(&row, width, container, band, left, available, sink)? {
+                    place_line(
+                        LineSizing::Equal(width),
+                        row,
+                        container,
+                        band,
+                        left,
+                        available,
+                        cursor,
+                        pending,
+                        sink,
+                    )?;
+                } else {
+                    place_column(row, container, left, available, cursor, pending, sink)?;
+                }
+                if !cards.as_slice().is_empty() {
+                    *cursor += container.row_gap.get();
+                }
+            }
+            return Ok(());
+        }
+        FlexWrap::Wrap => {}
+    }
     children.retain(is_flex_item);
     let gap = container.column_gap.resolve(available);
-    let sizing: Vec<Sizing> = children
+    let sizes: Vec<f32> = children
         .iter()
-        .map(|child| sizing_of(child, available))
+        .map(|child| sizing_of(child, available).map(|sizing| sizing.base.max(sizing.minimum)))
         .collect::<Result<_, _>>()?;
-    let sizes = solve(&sizing, available, gap);
+    let lines = line_lengths(&sizes, available, gap);
+    let mut rest = children;
+    for (index, length) in lines.into_iter().enumerate() {
+        if index > 0 {
+            pending.flush_into(cursor);
+            *cursor += container.row_gap.get();
+        }
+        let later = rest.split_off(length.min(rest.len()));
+        let line = std::mem::replace(&mut rest, later);
+        place_line(
+            LineSizing::Flex,
+            line,
+            container,
+            band,
+            left,
+            available,
+            cursor,
+            pending,
+            sink,
+        )?;
+    }
+    Ok(())
+}
+
+#[must_use]
+fn column_count(
+    tracks: GridTracks,
+    available: f32,
+    gap: f32,
+    items: usize,
+) -> std::num::NonZeroU16 {
+    use std::num::NonZeroU16;
+
+    const CSS_PIXEL: f32 = 72.0 / 96.0;
+    let (minimum, mut high) = match tracks {
+        GridTracks::Fixed(count) => return count,
+        GridTracks::Fill(minimum) => (minimum, u16::MAX),
+        GridTracks::Fit(minimum) => (minimum, u16::try_from(items).unwrap_or(u16::MAX).max(1)),
+    };
+
+    let minimum = minimum.get().max(CSS_PIXEL);
+    let mut low = NonZeroU16::MIN;
+    while low.get() < high {
+        let candidate = low.saturating_add((high - low.get()).div_ceil(2));
+        if track_width(candidate, available, gap) >= minimum {
+            low = candidate;
+        } else {
+            high = candidate.get() - 1;
+        }
+    }
+    low
+}
+
+fn track_width(count: std::num::NonZeroU16, available: f32, gap: f32) -> f32 {
+    let tracks = f32::from(count.get());
+    (available - gap * (tracks - 1.0)) / tracks
+}
+
+fn contains_grid(node: &BoxNode) -> bool {
+    matches!(node.flex_container.wrap, FlexWrap::Grid(_)) || node.children.iter().any(contains_grid)
+}
+
+#[must_use = "stack a row that cannot be kept whole"]
+fn grid_row_fits(
+    row: &[BoxNode],
+    width: f32,
+    container: BoxFlexContainer,
+    band: crate::contracts::Band,
+    left: f32,
+    available: f32,
+    sink: &Sink<'_>,
+) -> Result<bool, Error> {
+    if width <= 0.0
+        || row.iter().any(contains_grid)
+        || row
+            .iter()
+            .any(|card| Intrinsic::content_of(card).plus_margins(card).min > width)
+    {
+        return Ok(false);
+    }
+    let mut tallies = super::contracts::ScratchTallies::default();
+    let mut trial = tallies.sink(sink.usable, sink.sheet);
+
+    trial.measuring = sink.measuring;
+    let mut height = 0.0;
+
+    place_line(
+        LineSizing::Equal(width),
+        row.to_vec(),
+        container,
+        band,
+        left,
+        available,
+        &mut height,
+        &mut Collapse::default(),
+        &mut trial,
+    )?;
+    Ok(crate::contracts::UsableHeight::fits(
+        height,
+        sink.usable.get(),
+    ))
+}
+
+fn line_lengths(sizes: &[f32], available: f32, gap: f32) -> Vec<usize> {
+    let mut lines = Vec::new();
+    let mut count = 0_usize;
+    let mut total = 0.0_f32;
+    for size in sizes {
+        if count > 0 && total + gap + size > available {
+            lines.push(count);
+            count = 0;
+            total = 0.0;
+        }
+        total += if count > 0 { gap + size } else { *size };
+        count += 1;
+    }
+    if count > 0 {
+        lines.push(count);
+    }
+    lines
+}
+
+#[derive(Clone, Copy)]
+enum LineSizing {
+    Flex,
+    Equal(f32),
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "row placement needs the container, containing block, flow cursor and output lanes; sizing, local layout and lossless lane consumption stay one paired operation"
+)]
+fn place_line(
+    sizing: LineSizing,
+    mut children: Vec<BoxNode>,
+    container: BoxFlexContainer,
+    band: crate::contracts::Band,
+    left: f32,
+    available: f32,
+    cursor: &mut f32,
+    pending: &mut Collapse,
+    sink: &mut Sink<'_>,
+) -> Result<(), Error> {
+    children.retain(is_flex_item);
+    let gap = container.column_gap.resolve(available);
+    let sizes = match sizing {
+        LineSizing::Equal(width) => vec![width; children.len()],
+        LineSizing::Flex => {
+            let sizing: Vec<Sizing> = children
+                .iter()
+                .map(|child| sizing_of(child, available))
+                .collect::<Result<_, _>>()?;
+            solve(&sizing, available, gap)
+        }
+    };
     let starts = positions(&sizes, available, gap, container.justify);
 
     pending.flush_into(cursor);
@@ -218,19 +426,34 @@ pub(super) fn place_row(
             }
         }));
         let align = child.flex_item.align_self.unwrap_or(container.align_items);
-        let stretch = (align == FlexAlign::Stretch && (child.paints || child.border.any()))
-            .then(|| -> Result<StretchBox, Error> {
-                let border_left = left + *start + child.margin.left.get();
-                let border_width =
-                    (*width - child.margin.left.get() - child.margin.right.get()).max(0.0);
-                Ok(StretchBox {
-                    band: crate::contracts::Band::of(child.surface, border_left, border_width)?,
-                    border: child.border,
-                    left: border_left,
-                    width: border_width,
-                })
+        let stretch = (align == FlexAlign::Stretch
+            && (child.paints
+                || child.border.any()
+                || child.outline.is_some()
+                || !child.shadows.is_empty()))
+        .then(|| -> Result<StretchBox, Error> {
+            let border_left = left + *start + child.margin.left.get();
+            let border_width =
+                (*width - child.margin.left.get() - child.margin.right.get()).max(0.0);
+            Ok(StretchBox {
+                band: crate::contracts::Band::of(child.surface, border_left, border_width)?,
+
+                border: if child.marks.paints() {
+                    child.border
+                } else {
+                    crate::contracts::BorderEdges::default()
+                },
+                outline: child.outline,
+                shadows: if child.marks.paints() {
+                    child.shadows.clone()
+                } else {
+                    Vec::new()
+                },
+                left: border_left,
+                width: border_width,
             })
-            .transpose()?;
+        })
+        .transpose()?;
         if stretch.is_some() {
             child.surface = crate::contracts::Surface::Canvas;
         }
@@ -309,7 +532,7 @@ pub(super) fn place_row(
     )?)?;
     let member = [sink.units.len().saturating_sub(1)];
     for (item, offset) in laid.into_iter().zip(offsets) {
-        if let Some(stretch) = item.stretch
+        if let Some(stretch) = &item.stretch
             && stretch.border.any()
         {
             match Decoration::new(
@@ -326,6 +549,55 @@ pub(super) fn place_row(
                     .push(super::contracts::BoxPaint::Border(decoration)),
                 Err(Error::DecorationExtentDisagreesWithMembers { .. }) => {
                     *sink.not_enclosing = sink.not_enclosing.saturating_add(1);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if let Some(stretch) = &item.stretch
+            && let Some(outline) = stretch.outline
+        {
+            match super::box_outline::OutlineRecord::new(
+                Some(Length::try_new(top, "a stretched flex item's top")?),
+                Length::try_new(top + line_height, "a stretched flex item's bottom")?,
+                Length::try_new(stretch.left, "a stretched flex item's left")?,
+                Length::try_new(stretch.width, "a stretched flex item's width")?,
+                outline,
+                member.to_vec(),
+                sink.units,
+            ) {
+                Ok(record) => sink
+                    .decorations
+                    .push(super::contracts::BoxPaint::Outline(record)),
+                Err(Error::DecorationExtentDisagreesWithMembers { .. }) => {
+                    sink.decorations
+                        .push(super::contracts::BoxPaint::OutlineLost);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if let Some(stretch) = &item.stretch
+            && !stretch.shadows.is_empty()
+        {
+            match super::box_shadow::ShadowRecord::new(
+                (
+                    Some(Length::try_new(top, "a stretched flex item's top")?),
+                    Length::try_new(top + line_height, "a stretched flex item's bottom")?,
+                    Length::try_new(stretch.left, "a stretched flex item's left")?,
+                    Length::try_new(stretch.width, "a stretched flex item's width")?,
+                ),
+                None,
+                stretch.shadows.clone(),
+                member.to_vec(),
+                sink.units,
+            ) {
+                Ok(record) => sink
+                    .decorations
+                    .push(super::contracts::BoxPaint::Shadow(record)),
+                Err(Error::DecorationExtentDisagreesWithMembers { .. }) => {
+                    sink.decorations
+                        .push(super::contracts::BoxPaint::ShadowLost(
+                            stretch.shadows.len(),
+                        ));
                 }
                 Err(other) => return Err(other),
             }

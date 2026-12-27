@@ -171,7 +171,6 @@ pub(crate) fn names_the_drawing(name: &str, below_root: bool) -> bool {
             | "filter"
             | "isolation"
             | "mix-blend-mode"
-            | "opacity"
             | "paint-order"
             | "points"
             | "r"
@@ -179,11 +178,12 @@ pub(crate) fn names_the_drawing(name: &str, below_root: bool) -> bool {
             | "ry"
             | "shape-rendering"
             | "vector-effect"
-            | "visibility"
             | "x"
             | "y"
     );
-    let geometry_below_root = below_root && matches!(name, "height" | "width");
+
+    let geometry_below_root =
+        below_root && matches!(name, "height" | "width" | "visibility" | "opacity");
     family || exact || geometry_below_root
 }
 

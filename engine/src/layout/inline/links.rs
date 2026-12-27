@@ -10,6 +10,10 @@ pub(crate) fn push_link_region(
     baseline: f32,
     width: f32,
 ) -> Result<(), Error> {
+    if !owner.marks.paints() {
+        return Ok(());
+    }
+
     let Some(target) = owner.link.clone() else {
         return Ok(());
     };

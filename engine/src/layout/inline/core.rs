@@ -7,9 +7,14 @@ use crate::contracts::{
 use crate::layout::blocks::Collapse;
 
 use super::atoms::{LaidAtom, lay_atom};
-use super::contracts::{BoxStyle, InlinePiece, Piece, Run, Token, assemble};
+use super::contracts::{BoxStyle, InlinePiece, LineContext, Piece, Run, Token, assemble};
 
 impl Run {
+    pub(super) fn picture_lift(&self, height: f32) -> f32 {
+        let centred = self.marks.middle.map_or(0.0, |above| above - height / 2.0);
+        self.marks.raise + centred
+    }
+
     pub(super) fn ink_extent(&self) -> (f32, f32) {
         let (above, below) = self.authored_face.as_ref().map_or_else(
             || self.face.ink_extent(self.font_size.get()),
@@ -37,6 +42,7 @@ impl Run {
             anchors: Vec::new(),
             anchors_after: Vec::new(),
             white_space: style.white_space,
+            word_wrap: style.word_wrap,
         }
     }
 
@@ -46,17 +52,24 @@ impl Run {
     }
 
     pub(super) fn position(&self, text: &str) -> (f32, Option<crate::font::PositionedRun>) {
-        let unshaped = || crate::reader_text::measure(self.face, text, self.font_size.get());
-        self.authored_face.as_ref().map_or_else(
+        let tracking = self.marks.tracking;
+        let unshaped = || {
+            crate::reader_text::measure(self.face, text, self.font_size.get())
+                + tracking.extra(text)
+        };
+        let (width, positioned) = self.authored_face.as_ref().map_or_else(
             || (unshaped(), None),
             |face| {
-                let positioned = face.shape(text, self.font_size.get());
+                let positioned = face
+                    .shape(text, self.font_size.get())
+                    .map(|run| tracking.applied_to(run));
                 (
                     positioned.as_ref().map_or_else(unshaped, |run| run.advance),
                     positioned,
                 )
             },
-        )
+        );
+        (width.max(0.0), positioned)
     }
 }
 
@@ -78,19 +91,23 @@ pub(crate) fn gather(node: BoxNode, out: &mut Vec<InlinePiece>) {
 
         marks: node.marks.clone(),
         white_space: node.white_space,
+        tab_size: node.tab_size,
+        word_wrap: node.word_wrap,
         link: node.link,
         face: node.face,
         authored_face: node.authored_face,
         font_size: node.font_size,
         line_height: node.line_height,
+        text_indent: 0.0,
         text_align: node.text_align,
+        text_align_last: node.text_align_last,
         colour: node.colour,
 
         surface: node.surface,
 
         band: crate::contracts::Band::Canvas,
     };
-    let (width, max_width) = (node.width, node.max_width);
+    let (width, max_width, picture_style) = (node.width, node.max_width, node.picture_style);
     let BoxNode {
         content, children, ..
     } = node;
@@ -106,21 +123,31 @@ pub(crate) fn gather(node: BoxNode, out: &mut Vec<InlinePiece>) {
 
         InlineContent::Replaced(_) => {}
 
-        InlineContent::Placed(image) => out.push(InlinePiece::Image(Picture::new(
-            image,
-            style.link,
-            width,
-            max_width,
-            style.font_size,
-        ))),
+        InlineContent::Placed(image) => out.push(InlinePiece::Image(
+            Picture::new(
+                image,
+                style.link,
+                width,
+                max_width,
+                picture_style,
+                style.font_size,
+            )
+            .lifted(style.marks.raise, style.marks.middle)
+            .seen(&style.marks),
+        )),
 
-        InlineContent::Vector(graphic) => out.push(InlinePiece::Image(Picture::vector(
-            graphic,
-            style.link,
-            width,
-            max_width,
-            style.font_size,
-        ))),
+        InlineContent::Vector(graphic) => out.push(InlinePiece::Image(
+            Picture::vector(
+                graphic,
+                style.link,
+                width,
+                max_width,
+                picture_style,
+                style.font_size,
+            )
+            .lifted(style.marks.raise, style.marks.middle)
+            .seen(&style.marks),
+        )),
         InlineContent::Empty => {}
     }
     for child in children {
@@ -152,6 +179,7 @@ fn emit_blank_line(
 pub(crate) fn emit_pieces(
     pieces: &mut Vec<InlinePiece>,
     block: &BoxStyle,
+    indent: &mut f32,
     left: f32,
     available: f32,
     cursor: &mut f32,
@@ -185,10 +213,21 @@ pub(crate) fn emit_pieces(
             InlinePiece::Flex(_) | InlinePiece::InlineBlock(_) => {}
 
             InlinePiece::Image(picture) if alone => {
-                emit_lines(&mut runs, block, left, available, cursor, pending, sink)?;
+                emit_lines(
+                    &mut runs, block, left, available, indent, cursor, pending, sink,
+                )?;
 
                 pend_marks(sink, std::mem::take(&mut carried), left)?;
-                emit_alone(picture, block, left, available, cursor, pending, sink)?;
+                let shift = std::mem::take(indent).clamp(0.0, available.max(0.0));
+                emit_alone(
+                    picture,
+                    block,
+                    left + shift,
+                    available - shift,
+                    cursor,
+                    pending,
+                    sink,
+                )?;
                 line_ended = true;
             }
 
@@ -204,12 +243,15 @@ pub(crate) fn emit_pieces(
                     pend_marks(sink, marks, left)?;
                     if !line_ended {
                         emit_blank_line(block, cursor, pending, sink)?;
+                        *indent = 0.0;
                     }
                 } else {
                     if let Some(last) = runs.last_mut() {
                         last.anchors_after.append(&mut carried);
                     }
-                    emit_lines(&mut runs, block, left, available, cursor, pending, sink)?;
+                    emit_lines(
+                        &mut runs, block, left, available, indent, cursor, pending, sink,
+                    )?;
                 }
                 line_ended = false;
             }
@@ -226,7 +268,9 @@ pub(crate) fn emit_pieces(
             }
         }
     }
-    emit_lines(&mut runs, block, left, available, cursor, pending, sink)?;
+    emit_lines(
+        &mut runs, block, left, available, indent, cursor, pending, sink,
+    )?;
     sink.keep_lines(first, block.lines);
     Ok(())
 }
@@ -256,11 +300,19 @@ fn take_run_marks(runs: &mut Vec<Run>) -> Vec<crate::fragments::AnchorId> {
     marks
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordBoundary {
+    Joined,
+    Spaced,
+    FreshLine,
+    Continuation,
+}
+
 enum MixedItem {
     Word {
         run: usize,
         word: String,
-        space_before: bool,
+        boundary: WordBoundary,
     },
     Atom {
         node: Box<BoxNode>,
@@ -276,10 +328,10 @@ impl MixedItem {
             Self::Word {
                 run,
                 word,
-                space_before,
+                boundary,
             } => runs.get(*run).map_or(0.0, |style| {
                 let mut text = String::new();
-                if !first && *space_before {
+                if !first && *boundary == WordBoundary::Spaced {
                     text.push(' ');
                 }
                 text.push_str(word);
@@ -328,25 +380,50 @@ fn emit_mixed_pieces(
 
                 let text = run.text.clone();
                 runs.push(run);
+
+                let style = runs.last();
+                debug_assert!(style.is_some());
                 whitespace_pending |= text.starts_with(|c: char| c.is_ascii_whitespace());
                 for (position, part, word) in words(&text) {
-                    let item = MixedItem::Word {
-                        run: run_index,
-                        word: word.to_owned(),
-                        space_before: part == 0 && (whitespace_pending || position > 0),
+                    let space = part == 0 && (whitespace_pending || position > 0);
+
+                    let split = style.is_some_and(|run| {
+                        run.needs_split(LineContext::Mixed, available, || run.width_of(word))
+                    });
+                    let mut emit = |piece: &str, first: bool| {
+                        let item = MixedItem::Word {
+                            run: run_index,
+                            word: piece.to_owned(),
+                            boundary: if !first {
+                                WordBoundary::Continuation
+                            } else if !space {
+                                WordBoundary::Joined
+                            } else if split {
+                                WordBoundary::FreshLine
+                            } else {
+                                WordBoundary::Spaced
+                            },
+                        };
+                        push_mixed(
+                            item,
+                            &mut line,
+                            &mut line_width,
+                            &runs,
+                            block,
+                            left,
+                            available,
+                            cursor,
+                            pending,
+                            sink,
+                        )
                     };
-                    push_mixed(
-                        item,
-                        &mut line,
-                        &mut line_width,
-                        &runs,
-                        block,
-                        left,
-                        available,
-                        cursor,
-                        pending,
-                        sink,
-                    )?;
+                    if split {
+                        for (offset, cluster) in super::tokens::clusters(word).enumerate() {
+                            emit(cluster, offset == 0)?;
+                        }
+                    } else {
+                        emit(word, true)?;
+                    }
                     whitespace_pending = false;
                 }
                 whitespace_pending |= text.ends_with(|c: char| c.is_ascii_whitespace());
@@ -458,7 +535,14 @@ fn push_mixed(
     sink: &mut crate::layout::contracts::Sink<'_>,
 ) -> Result<(), Error> {
     let addition = item.width(runs, line.is_empty());
-    if !line.is_empty() && *line_width + addition > available {
+    let fresh = matches!(
+        item,
+        MixedItem::Word {
+            boundary: WordBoundary::FreshLine,
+            ..
+        }
+    );
+    if !line.is_empty() && (fresh || *line_width + addition > available) {
         place_mixed_line(
             std::mem::take(line),
             *line_width,
@@ -478,7 +562,12 @@ fn push_mixed(
 }
 
 enum ReadyMixed {
-    Word { run: usize, text: String, x: f32 },
+    Word {
+        run: usize,
+        text: String,
+        x: f32,
+        continuation: bool,
+    },
     Atom(LaidAtom),
 }
 
@@ -514,19 +603,24 @@ fn place_mixed_line(
             MixedItem::Word {
                 run,
                 word,
-                space_before,
+                boundary,
             } => {
                 let Some(style) = runs.get(run) else {
                     continue;
                 };
                 let mut text = String::new();
-                if position > 0 && space_before {
+                if position > 0 && boundary == WordBoundary::Spaced {
                     text.push(' ');
                 }
                 text.push_str(&word);
                 let width = style.width_of(&text);
                 text_height = text_height.max(style.line_height.get());
-                ready.push(ReadyMixed::Word { run, text, x });
+                ready.push(ReadyMixed::Word {
+                    run,
+                    text,
+                    x,
+                    continuation: boundary == WordBoundary::Continuation,
+                });
                 x += width;
             }
             MixedItem::Atom {
@@ -573,17 +667,16 @@ fn place_mixed_line(
     let text_offset = line_baseline - text_baseline;
     let mut flows = Vec::with_capacity(ready.len());
     let mut decorations = Vec::new();
-    for item in ready {
+    let mut fragments = Vec::new();
+    let mut links = Vec::new();
+    let mut ready = ready.into_iter().peekable();
+    while let Some(item) = ready.next() {
         match item {
-            ReadyMixed::Word { run, text, x } => {
+            ReadyMixed::Word { run, text, x, .. } => {
                 let Some(style) = runs.get(run) else {
                     continue;
                 };
-                let width = style.width_of(&text);
-                let positioned = style
-                    .authored_face
-                    .as_ref()
-                    .and_then(|face| face.shape(&text, style.font_size.get()));
+                let (width, positioned) = style.position(&text);
                 let fragment = FlowFragment {
                     text,
                     x: Length::try_new(x, "placing text beside an inline flex atom")?,
@@ -597,8 +690,9 @@ fn place_mixed_line(
                     positioned,
                     colour: style.colour,
                     rules: style.marks.rules(width, None),
+                    painted: style.marks.paints(),
+                    tracking: style.marks.tracking,
                 };
-                let mut links = Vec::new();
                 push_link_region(
                     &mut links,
                     style,
@@ -607,12 +701,18 @@ fn place_mixed_line(
                     text_baseline,
                     width,
                 )?;
+                fragments.push(fragment);
+
+                if matches!(ready.peek(), Some(ReadyMixed::Word { run: next, continuation: true, .. }) if *next == run)
+                {
+                    continue;
+                }
                 let unit = FlowUnit::line_with_links(
                     Length::try_new(0.0, "an atomic inline text top")?,
                     Length::try_new(text_height, "an atomic inline text height")?,
                     Band::Canvas,
-                    vec![fragment],
-                    links,
+                    std::mem::take(&mut fragments),
+                    std::mem::take(&mut links),
                 )?;
                 flows.push(crate::contracts::FlexItemFlow::new(vec![unit], text_offset));
             }
@@ -648,11 +748,16 @@ fn place_mixed_line(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the same geometry-and-sink parameters as its sibling emitters, which allow it alike"
+)]
 fn emit_lines(
     runs: &mut Vec<Run>,
     block: &BoxStyle,
     left: f32,
     available: f32,
+    indent: &mut f32,
     cursor: &mut f32,
     pending: &mut Collapse,
     sink: &mut crate::layout::contracts::Sink<'_>,
@@ -660,10 +765,14 @@ fn emit_lines(
     let mut gathered = std::mem::take(runs);
 
     let tallest = sink.usable.get() - block.line_height.get();
-    for picture in gathered.iter_mut().filter_map(|run| run.picture.as_mut()) {
-        picture.fit(available, tallest);
+    for run in &mut gathered {
+        let room = (tallest - run.marks.raise.abs()).max(1.0);
+        if let Some(picture) = run.picture.as_mut() {
+            picture.fit(available, room);
+        }
     }
     let (tokens, unplaced) = tokenize_placed(&gathered);
+    let tokens = super::tokens::break_overflowing(tokens, &gathered, available);
 
     if !unplaced.is_empty() {
         let at = crate::contracts::Length::try_new(left, "a fragment mark's left edge")?;
@@ -686,6 +795,9 @@ fn emit_lines(
         space + token.word_advance
     };
 
+    let shift = std::mem::take(indent);
+    let shift = shift.clamp(0.0, available.max(0.0));
+    let (mut line_left, mut line_room) = (left + shift, available - shift);
     let mut line: Vec<&Token> = Vec::new();
     let mut line_width = 0.0_f32;
     for (position, token) in tokens.iter().enumerate() {
@@ -694,12 +806,15 @@ fn emit_lines(
 
         let slack = if token.space_before { 0.0 } else { 0.01 };
         if !line.is_empty()
-            && !token.keep
-            && line_width + super::tokens::unbroken(token, after, addition) > available + slack
+            && (token.fresh_line
+                || (!token.keep
+                    && line_width + super::tokens::unbroken(token, after, addition)
+                        > line_room + slack))
         {
             place_line(
-                &line, line_width, &gathered, block, left, available, cursor, true, sink,
+                &line, line_width, &gathered, block, line_left, line_room, cursor, true, sink,
             )?;
+            (line_left, line_room) = (left, available);
             line.clear();
             line_width = 0.0;
         }
@@ -713,7 +828,7 @@ fn emit_lines(
     }
     if !line.is_empty() {
         place_line(
-            &line, line_width, &gathered, block, left, available, cursor, false, sink,
+            &line, line_width, &gathered, block, line_left, line_room, cursor, false, sink,
         )?;
     }
     Ok(())
@@ -749,13 +864,9 @@ fn place_line(
 ) -> Result<(), Error> {
     let line_width = line_width - super::tokens::hanging(line.iter().rev().copied());
 
-    let (offset, stretch) = super::pieces::align(
-        block.text_align,
-        line,
-        runs,
-        available - line_width,
-        wrapped,
-    );
+    let (alignment, stretching) = block.line_alignment(wrapped);
+    let (offset, stretch) =
+        super::pieces::align(alignment, line, runs, available - line_width, stretching);
 
     record_if_line_overruns(sink, left + offset, line_width);
 
@@ -799,6 +910,8 @@ fn place_line(
 
     let marks = token_marks(line, left + offset, stretch, *cursor)?;
     let mut fragments = Vec::new();
+
+    let mut held_hidden_picture = false;
     let mut x = left + offset;
     for piece in pieces {
         let rules = super::marks::rules_of(&piece, runs);
@@ -813,32 +926,34 @@ fn place_line(
             continue;
         };
         if let Some(picture) = &run.picture {
-            let (drawn, region) = picture.place(x, baseline - picture.height(), sink)?;
-            match drawn {
-                DrawnPicture::Image(image) => images.push(image),
-                DrawnPicture::Vector(vector) => vectors.push(vector),
+            held_hidden_picture |= !run.marks.paints();
+            if run.marks.paints() {
+                let rise = run.picture_lift(picture.height());
+                let (drawn, region) = picture.place(x, baseline - rise - picture.height(), sink)?;
+                match drawn {
+                    DrawnPicture::Image(image) => images.push(image),
+                    DrawnPicture::Vector(vector) => vectors.push(vector),
+                }
+                links.extend(region);
             }
-            links.extend(region);
             x += width;
             continue;
         }
-        fragments.push(FlowFragment {
+        fragments.push(fragment_of(
+            run,
             text,
-            x: Length::try_new(x, "placing a fragment")?,
-            y: Length::try_new(baseline - run.marks.raise, "placing a fragment")?,
-            line_height: Length::try_new(line_height, "placing a line")?,
-            font_size: run.font_size,
-            face: run.face,
+            (x, baseline),
+            line_height,
             positioned,
-            colour: run.colour,
             rules,
-        });
+        )?);
         x += width;
     }
 
-    let line_baseline = (!fragments.is_empty() || !images.is_empty() || !vectors.is_empty())
-        .then(|| Length::try_new(baseline, "a line's baseline"))
-        .transpose()?;
+    let line_baseline =
+        (!fragments.is_empty() || !images.is_empty() || !vectors.is_empty() || held_hidden_picture)
+            .then(|| Length::try_new(baseline, "a line's baseline"))
+            .transpose()?;
     let unit = FlowUnit::line_with_links(
         Length::try_new(*cursor, "the top of a line box")?,
         Length::try_new(line_height, "the height of a line box")?,
@@ -854,6 +969,29 @@ fn place_line(
 
     *cursor += line_height;
     Ok(())
+}
+
+fn fragment_of(
+    run: &Run,
+    text: String,
+    (x, baseline): (f32, f32),
+    line_height: f32,
+    positioned: Option<crate::contracts::PositionedRun>,
+    rules: Option<crate::contracts::TextRules>,
+) -> Result<FlowFragment, Error> {
+    Ok(FlowFragment {
+        text,
+        x: Length::try_new(x, "placing a fragment")?,
+        y: Length::try_new(baseline - run.marks.raise, "placing a fragment")?,
+        line_height: Length::try_new(line_height, "placing a line")?,
+        font_size: run.font_size,
+        face: run.face,
+        positioned,
+        colour: run.colour,
+        rules,
+        painted: run.marks.paints(),
+        tracking: run.marks.tracking,
+    })
 }
 
 fn token_marks(

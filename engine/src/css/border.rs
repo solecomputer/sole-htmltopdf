@@ -12,6 +12,14 @@ pub(crate) enum Side {
 pub(crate) enum Sides {
     All,
     One(Side),
+
+    Axis(Axis),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Axis {
+    Inline,
+    Block,
 }
 
 impl Sides {
@@ -19,7 +27,24 @@ impl Sides {
         match self {
             Self::All => 4,
             Self::One(_) => 1,
+            Self::Axis(_) => 2,
         }
+    }
+
+    fn expand<T: Copy>(self, values: &[T]) -> Option<[T; 4]> {
+        let Self::Axis(axis) = self else {
+            return expand(values);
+        };
+        let (start, end) = match values {
+            [both] => (*both, *both),
+            [start, end] => (*start, *end),
+            _ => return None,
+        };
+
+        Some(match axis {
+            Axis::Inline => [start, end, start, start],
+            Axis::Block => [start, start, end, start],
+        })
     }
 
     fn only(side: &str) -> Option<Self> {
@@ -36,6 +61,8 @@ impl Sides {
         match self {
             Self::All => true,
             Self::One(named) => named == side,
+            Self::Axis(Axis::Inline) => matches!(side, Side::Left | Side::Right),
+            Self::Axis(Axis::Block) => matches!(side, Side::Top | Side::Bottom),
         }
     }
 }
@@ -108,6 +135,9 @@ pub(crate) fn addresses(name: &str) -> Option<(Sides, Component)> {
     }
 
     let rest = rest.strip_prefix('-')?;
+    if let Some(logical) = logical(rest) {
+        return Some(logical);
+    }
     if let Some(component) = Component::of(rest) {
         return Some((Sides::All, component));
     }
@@ -119,7 +149,43 @@ pub(crate) fn addresses(name: &str) -> Option<(Sides, Component)> {
     if tail.is_empty() {
         return Some((sides, Component::Shorthand));
     }
-    Some((sides, Component::of(tail.trim_start_matches('-'))?))
+    Some((sides, Component::of(tail.strip_prefix('-')?)?))
+}
+
+fn logical(rest: &str) -> Option<(Sides, Component)> {
+    let (axis, tail) = if let Some(tail) = rest.strip_prefix("inline") {
+        (Axis::Inline, tail)
+    } else {
+        (Axis::Block, rest.strip_prefix("block")?)
+    };
+
+    let words: Vec<&str> = match tail {
+        "" => Vec::new(),
+        _ => tail.strip_prefix('-')?.split('-').collect(),
+    };
+    let (sides, component) = match words.as_slice() {
+        [] => (Sides::Axis(axis), Component::Shorthand),
+        [word] => match logical_side(axis, word) {
+            Some(side) => (Sides::One(side), Component::Shorthand),
+            None => (Sides::Axis(axis), Component::of(word)?),
+        },
+        [word, component] => (
+            Sides::One(logical_side(axis, word)?),
+            Component::of(component)?,
+        ),
+        _ => return None,
+    };
+    Some((sides, component))
+}
+
+fn logical_side(axis: Axis, word: &str) -> Option<Side> {
+    match (axis, word) {
+        (Axis::Inline, "start") => Some(Side::Left),
+        (Axis::Inline, "end") => Some(Side::Right),
+        (Axis::Block, "start") => Some(Side::Top),
+        (Axis::Block, "end") => Some(Side::Bottom),
+        (_, _) => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +261,7 @@ fn longhand<T: Copy>(
             Err(()) => return Parsed::Malformed,
         }
     }
-    let Some(expanded) = expand(&values) else {
+    let Some(expanded) = sides.expand(&values) else {
         return Parsed::Malformed;
     };
     Parsed::Update(per_side(sides, expanded.map(&into)))
@@ -235,7 +301,7 @@ fn styles(sides: Sides, parser: &mut cssparser::Parser<'_, '_>) -> Parsed {
             Style::Malformed => return Parsed::Malformed,
         }
     }
-    let Some(expanded) = expand(&values) else {
+    let Some(expanded) = sides.expand(&values) else {
         return Parsed::Malformed;
     };
     let update = per_side(
@@ -263,7 +329,7 @@ fn colours(sides: Sides, parser: &mut cssparser::Parser<'_, '_>) -> Parsed {
             Colour::Malformed => return Parsed::Malformed,
         }
     }
-    let Some(expanded) = expand(&values) else {
+    let Some(expanded) = sides.expand(&values) else {
         return Parsed::Malformed;
     };
     Parsed::Update(per_side(
@@ -275,7 +341,7 @@ fn colours(sides: Sides, parser: &mut cssparser::Parser<'_, '_>) -> Parsed {
     ))
 }
 
-fn stop_at_important(parser: &mut cssparser::Parser<'_, '_>) -> bool {
+pub(super) fn stop_at_important(parser: &mut cssparser::Parser<'_, '_>) -> bool {
     let before = parser.state();
     let bang = parser.expect_delim('!').is_ok();
     parser.reset(&before);
@@ -359,7 +425,7 @@ fn shorthand(sides: Sides, parser: &mut cssparser::Parser<'_, '_>) -> Parsed {
 
 const MEDIUM: Spacing = Spacing::points(3.0);
 
-fn width(parser: &mut cssparser::Parser<'_, '_>) -> Option<Spacing> {
+pub(super) fn width(parser: &mut cssparser::Parser<'_, '_>) -> Option<Spacing> {
     if let Ok(keyword) = parser.try_parse(|p| p.expect_ident().map(|i| i.to_ascii_lowercase())) {
         return match keyword.as_str() {
             "thin" => Some(Spacing::points(1.0)),
@@ -372,7 +438,7 @@ fn width(parser: &mut cssparser::Parser<'_, '_>) -> Option<Spacing> {
     let spacing = parser
         .try_parse(super::declarations::parse_length_value)
         .ok()?;
-    (spacing.points >= 0.0 && spacing.em >= 0.0).then_some(spacing)
+    (!spacing.is_negative()).then_some(spacing)
 }
 
 enum Style {
@@ -461,10 +527,11 @@ pub(super) fn colour(parser: &mut cssparser::Parser<'_, '_>, naming: Naming) -> 
         cssparser::Token::IDHash(hex) | cssparser::Token::Hash(hex) => match from_hex(&hex) {
             Some(rgb) => Colour::Used(SpecifiedColour::Explicit(rgb)),
 
-            None if matches!(hex.len(), 4 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) => {
-                Colour::Refused(format!("{}: #{hex} (alpha)", naming.value))
-            }
-            None => Colour::Malformed,
+            None => match super::colour_function::hex_with_alpha(&hex) {
+                Some((rgb, alpha)) if alpha >= 1.0 => Colour::Used(SpecifiedColour::Explicit(rgb)),
+                Some(_) => Colour::Refused(format!("{}: #{hex} (alpha)", naming.value)),
+                None => Colour::Malformed,
+            },
         },
 
         cssparser::Token::Ident(name) if name.eq_ignore_ascii_case("transparent") => {
@@ -479,18 +546,35 @@ pub(super) fn colour(parser: &mut cssparser::Parser<'_, '_>, naming: Naming) -> 
         {
             Colour::Refused(format!("{}: {name}", naming.keyword))
         }
-        cssparser::Token::Ident(name) => match named(&name.to_ascii_lowercase()) {
-            Some(rgb) => Colour::Used(SpecifiedColour::Explicit(rgb)),
-
-            None if name.eq_ignore_ascii_case("currentcolor") => {
+        cssparser::Token::Ident(name) => {
+            let lower = name.to_ascii_lowercase();
+            if lower == "currentcolor" {
                 Colour::Used(SpecifiedColour::CurrentColor)
-            }
-            None if is_colour_name(&name.to_ascii_lowercase()) => {
+            } else if let Ok((red, green, blue)) = cssparser::color::parse_named_color(&lower) {
+                Colour::Used(SpecifiedColour::Explicit(Rgb::from_bytes(red, green, blue)))
+            } else if is_colour_name(&lower) {
                 Colour::Refused(format!("{}: {name}", naming.value))
+            } else {
+                Colour::Malformed
             }
-            None => Colour::Malformed,
-        },
-        cssparser::Token::Function(name) => Colour::Refused(format!("{}: {name}()", naming.value)),
+        }
+        cssparser::Token::Function(name) => {
+            match super::colour_function::parse(&name.to_ascii_lowercase(), parser) {
+                Some(super::colour_function::Function::Opaque(rgb)) => {
+                    Colour::Used(SpecifiedColour::Explicit(rgb))
+                }
+
+                Some(super::colour_function::Function::Translucent(..)) => {
+                    Colour::Refused(format!("{}: {name}() (alpha)", naming.value))
+                }
+                Some(super::colour_function::Function::Unsupported) => Colour::Refused(format!(
+                    "{}: {name}() (unsupported component)",
+                    naming.value
+                )),
+                Some(super::colour_function::Function::Malformed) => Colour::Malformed,
+                None => Colour::Refused(format!("{}: {name}()", naming.value)),
+            }
+        }
 
         _ => Colour::Malformed,
     }
@@ -516,24 +600,6 @@ fn from_hex(hex: &str) -> Option<Rgb> {
     };
 
     Some(Rgb::from_bytes(red, green, blue))
-}
-
-fn named(name: &str) -> Option<Rgb> {
-    let grey = |value: f32| Rgb::try_new(value, value, value).ok();
-    match name {
-        "black" => grey(0.0),
-        "white" => grey(1.0),
-        "gray" | "grey" => grey(128.0 / 255.0),
-        "silver" => grey(192.0 / 255.0),
-        "red" => Rgb::try_new(1.0, 0.0, 0.0).ok(),
-        "lime" => Rgb::try_new(0.0, 1.0, 0.0).ok(),
-        "blue" => Rgb::try_new(0.0, 0.0, 1.0).ok(),
-        "green" => Rgb::try_new(0.0, 128.0 / 255.0, 0.0).ok(),
-        "navy" => Rgb::try_new(0.0, 0.0, 128.0 / 255.0).ok(),
-        "maroon" => Rgb::try_new(128.0 / 255.0, 0.0, 0.0).ok(),
-        "yellow" => Rgb::try_new(1.0, 1.0, 0.0).ok(),
-        _ => None,
-    }
 }
 
 fn is_colour_name(name: &str) -> bool {

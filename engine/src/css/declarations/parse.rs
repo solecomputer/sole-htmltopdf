@@ -1,10 +1,12 @@
 use cssparser::{DeclarationParser, ParserInput, RuleBodyItemParser, RuleBodyParser};
 
-use super::super::border;
+use super::super::contracts::MathTokens;
 use super::super::contracts::{
-    BACKGROUND_NAMING, BackgroundValue, COLOR_NAMING, Declared, MAX_LENGTH_POINTS,
-    NORMAL_LINE_HEIGHT, Parsed, Property,
+    BACKGROUND_NAMING, BackgroundValue, COLOR_NAMING, Declared, DeclaredLineHeight,
+    MAX_LENGTH_POINTS, MathDeclaration, NORMAL_LINE_HEIGHT, Parsed, Property, Quantity,
+    SpecifiedLength,
 };
+use super::super::{border, calc, custom};
 use super::{EdgeError, parse_edges, parse_margin_edges};
 use crate::contracts::MAX_COLUMN_COUNT;
 use crate::contracts::{FontStyle, TextAlign};
@@ -22,6 +24,7 @@ pub(crate) fn parse_declarations_in(
         parsed: Parsed::default(),
         base: base.map(std::path::Path::to_path_buf),
         rules,
+        defer: true,
     };
     let malformed = drive_declarations(source, &mut collector);
 
@@ -30,6 +33,37 @@ pub(crate) fn parse_declarations_in(
         parsed.malformed.record("<unparsable declaration>");
     }
     parsed
+}
+
+pub(crate) fn parse_substituted(
+    name: &str,
+    text: &str,
+    base: Option<&std::path::Path>,
+    rules: crate::contracts::BoxWidthRules,
+) -> Parsed {
+    let mut collector = Collector {
+        parsed: Parsed::default(),
+        base: base.map(std::path::Path::to_path_buf),
+        rules,
+        defer: false,
+    };
+    let mut input = ParserInput::new(text);
+    let mut parser = cssparser::Parser::new(&mut input);
+    let start = parser.state();
+    if collector
+        .parse_value(
+            cssparser::CowRcStr::from(name.to_owned()),
+            &mut parser,
+            &start,
+        )
+        .is_err()
+    {
+        collector
+            .parsed
+            .malformed
+            .record(&format!("{name}: not valid after var() substitution"));
+    }
+    collector.parsed
 }
 
 pub(crate) fn drive_declarations<'i, P>(source: &'i str, collector: &mut P) -> usize
@@ -67,6 +101,8 @@ struct Collector {
     base: Option<std::path::PathBuf>,
 
     rules: crate::contracts::BoxWidthRules,
+
+    defer: bool,
 }
 
 impl<'i> DeclarationParser<'i> for Collector {
@@ -79,12 +115,43 @@ impl<'i> DeclarationParser<'i> for Collector {
         parser: &mut cssparser::Parser<'i, 't>,
         _declaration_start: &cssparser::ParserState,
     ) -> Result<(), cssparser::ParseError<'i, ()>> {
-        let lowered = name.to_ascii_lowercase();
+        if self.defer && name.starts_with("--") {
+            return self.custom_property(&name, parser);
+        }
+
+        let lowered = super::super::logical_size::physical(&name.to_ascii_lowercase()).to_owned();
 
         self.parsed.names.push(lowered.clone());
-        match value_of(&lowered, parser, self.base.as_deref(), self.rules) {
+        let state = parser.state();
+        let raw = custom::read_raw(parser);
+        if self.defer && raw.scan.has_var {
+            return self.defer_declaration(lowered, &raw, parser);
+        }
+
+        let math = if raw.scan.math == MathTokens::Present && !lowered.starts_with("background") {
+            MathDeclaration::read(&lowered, raw.text, self.rules)
+        } else {
+            None
+        };
+        let outcome = if let Some(math) = math {
+            math
+        } else {
+            parser.reset(&state);
+            value_of(&lowered, parser, self.base.as_deref(), self.rules)
+        };
+
+        let outcome = if raw.scan.math == MathTokens::Percentage
+            && (matches!(outcome, Outcome::Malformed)
+                || (matches!(outcome, Outcome::Value(_) | Outcome::Translated { .. })
+                    && !super::super::colour_function::nothing_but_important_left(parser)))
+        {
+            Outcome::Refused(format!("{lowered}: percentage in CSS math"))
+        } else {
+            outcome
+        };
+        match outcome {
             Outcome::Value(property) => {
-                let important = finish_declaration(parser)?;
+                let important = finish_declaration(parser)? || raw.important;
                 self.parsed.declarations.push(Declared {
                     property,
                     important,
@@ -99,13 +166,15 @@ impl<'i> DeclarationParser<'i> for Collector {
             }
 
             Outcome::Unknown => {
-                self.parsed.unsupported.record(&lowered);
+                if !super::super::inert::has_no_effect_on_paper(&lowered) {
+                    self.parsed.unsupported.record(&lowered);
+                }
                 while parser.next().is_ok() {}
                 Ok(())
             }
 
             Outcome::Translated { property, what } => {
-                let important = finish_declaration(parser)?;
+                let important = finish_declaration(parser)? || raw.important;
                 self.parsed.translated.record(&what);
                 self.parsed.declarations.push(Declared {
                     property,
@@ -116,6 +185,63 @@ impl<'i> DeclarationParser<'i> for Collector {
 
             Outcome::Malformed => Err(parser.new_custom_error::<(), ()>(())),
         }
+    }
+}
+
+impl Collector {
+    fn custom_property<'i>(
+        &mut self,
+        name: &str,
+        parser: &mut cssparser::Parser<'i, '_>,
+    ) -> Result<(), cssparser::ParseError<'i, ()>> {
+        let Some(custom_name) = crate::contracts::CustomName::try_new(name) else {
+            return Err(parser.new_custom_error::<(), ()>(()));
+        };
+        self.parsed.names.push(name.to_owned());
+        let raw = super::super::custom::read_raw(parser);
+        let usable = !raw.scan.unusable && raw.text.len() <= super::super::custom::MAX_TEXT_BYTES;
+        let value = if usable {
+            crate::contracts::CustomValue::Text(std::sync::Arc::from(raw.text))
+        } else {
+            self.parsed.translated.record(&format!(
+                "{name}: a value that cannot be used as a variable"
+            ));
+            crate::contracts::CustomValue::Invalid
+        };
+        self.parsed.declarations.push(Declared {
+            property: Property::Custom {
+                name: custom_name,
+                value,
+            },
+            important: raw.important,
+        });
+        Ok(())
+    }
+
+    fn defer_declaration<'i>(
+        &mut self,
+        name: String,
+        raw: &custom::Raw<'_>,
+        parser: &cssparser::Parser<'i, '_>,
+    ) -> Result<(), cssparser::ParseError<'i, ()>> {
+        if raw.scan.unusable {
+            return Err(parser.new_custom_error::<(), ()>(()));
+        }
+        if raw.text.len() > super::super::custom::MAX_TEXT_BYTES {
+            self.parsed
+                .unsupported
+                .record(&format!("{name}: a value with var() over 16 KiB"));
+            return Ok(());
+        }
+        self.parsed.declarations.push(Declared {
+            property: Property::Deferred(crate::contracts::DeferredDeclaration {
+                name,
+                text: std::sync::Arc::from(raw.text),
+                base: self.base.as_deref().map(std::sync::Arc::from),
+            }),
+            important: raw.important,
+        });
+        Ok(())
     }
 }
 
@@ -135,7 +261,7 @@ pub(crate) enum Outcome {
     clippy::too_many_lines,
     reason = "the declaration dispatcher is exhaustive over the supported property vocabulary; splitting it would create a second routing table"
 )]
-fn value_of(
+pub(crate) fn value_of(
     name: &str,
     parser: &mut cssparser::Parser<'_, '_>,
     base: Option<&std::path::Path>,
@@ -152,6 +278,12 @@ fn value_of(
             border::Parsed::Malformed => Outcome::Malformed,
         };
     }
+    if let Some(outcome) = super::super::font_shorthand::value_of(name, parser) {
+        return outcome;
+    }
+    if let Some(outcome) = super::super::radius::value_of(name, parser) {
+        return outcome;
+    }
     if let Some(outcome) = super::super::flex::value_of(name, parser) {
         return outcome;
     }
@@ -161,8 +293,29 @@ fn value_of(
     if let Some(outcome) = super::super::lists::value_of(name, parser, base)
         .or_else(|| super::super::decoration::value_of(name, parser))
         .or_else(|| super::super::white_space::value_of(name, parser))
+        .or_else(|| super::super::text_transform::value_of(name, parser))
+        .or_else(|| super::super::visibility::value_of(name, parser))
+        .or_else(|| super::super::object_position::value_of(name, parser, rules))
+        .or_else(|| super::super::opacity::value_of(name, parser))
+        .or_else(|| super::super::column_rule::value_of(name, parser))
+        .or_else(|| super::super::text_indent::value_of(name, parser))
+        .or_else(|| super::super::spacing_text::value_of(name, parser))
         .or_else(|| super::super::max_width::value_of(name, parser))
+        .or_else(|| super::super::max_height::value_of(name, parser))
         .or_else(|| super::super::min_width::value_of(name, parser))
+        .or_else(|| super::super::min_height::value_of(name, parser))
+        .or_else(|| super::super::aspect_ratio::value_of(name, parser))
+        .or_else(|| super::super::text_shadow::value_of(name, parser))
+        .or_else(|| super::super::box_shadow::value_of(name, parser))
+        .or_else(|| super::super::tab_size::value_of(name, parser))
+        .or_else(|| super::super::word_wrap::value_of(name, parser, rules))
+        .or_else(|| super::super::counters::value_of(name, parser))
+        .or_else(|| super::super::quotes::value_of(name, parser))
+        .or_else(|| super::super::small_caps::value_of(name, parser))
+        .or_else(|| super::super::underline_offset::value_of(name, parser))
+        .or_else(|| super::super::empty_cells::value_of(name, parser))
+        .or_else(|| super::super::text_align_last::value_of(name, parser))
+        .or_else(|| super::super::content::value_of(name, parser))
         .or_else(|| super::super::table::value_of(name, parser))
     {
         return outcome;
@@ -182,10 +335,15 @@ fn value_of(
             Err(()) => Outcome::Malformed,
         },
         "margin" => match rules {
+
+
             crate::contracts::BoxWidthRules::Refused => match parse_edges(parser) {
                 Ok(edges) => Outcome::Value(Property::Margin(
                     crate::contracts::MarginEdges::from_lengths(edges),
                 )),
+
+
+
 
                 Err(EdgeError::Auto) => Outcome::Refused("margin: auto".to_owned()),
                 Err(EdgeError::Malformed) => Outcome::Malformed,
@@ -199,6 +357,8 @@ fn value_of(
             Ok(width) => Outcome::Value(Property::Width(width)),
             Err(()) => Outcome::Malformed,
         },
+
+
 
         "height" => match parse_width(parser) {
             Ok(height) => Outcome::Value(Property::Height(height)),
@@ -228,12 +388,39 @@ fn value_of(
             Err(()) => Outcome::Malformed,
         },
         "padding" => match parse_edges(parser) {
-            Ok(edges) => Outcome::Value(Property::Padding(edges)),
+            Ok(edges) if ![edges.top, edges.right, edges.bottom, edges.left]
+                .iter().any(|edge| edge.is_negative()) => {
+                    Outcome::Value(Property::Padding(edges))
+                }
 
-            Err(_) => Outcome::Malformed,
+
+            Ok(_) | Err(_) => Outcome::Malformed,
         },
+        "object-fit" if rules == crate::contracts::BoxWidthRules::Admitted => {
+            use crate::contracts::ObjectFit;
+            let fit = match keyword(parser).as_deref() {
+                Some("fill" | "initial" | "unset") => Some(ObjectFit::Fill),
+                Some("contain") => Some(ObjectFit::Contain),
+                Some("scale-down") => Some(ObjectFit::ScaleDown),
+                Some("inherit") => None,
+                Some(value @ ("cover" | "none")) => {
+                    return Outcome::Refused(format!(
+                        "object-fit: {value} requires clipping; default fill may stretch the picture"
+                    ));
+                }
+                Some("revert" | "revert-layer") => return Outcome::Refused("object-fit: revert".to_owned()),
+                Some(_) | None => return Outcome::Malformed,
+            };
+            Outcome::Value(Property::ObjectFit(fit))
+        }
+        "grid-template-columns" if rules == crate::contracts::BoxWidthRules::Admitted => {
+            super::super::flex::grid_columns(parser)
+        }
         "display" => match keyword(parser).as_deref() {
+
+
             Some("none") => Outcome::Value(Property::DisplayNone),
+            Some("contents") => Outcome::Value(Property::DisplayContents),
             Some("list-item") => Outcome::Value(Property::DisplayListItem),
             Some("block" | "flow-root") => {
                 Outcome::Value(Property::Display(crate::contracts::Display::Block))
@@ -242,6 +429,17 @@ fn value_of(
             Some("inline-block") => {
                 Outcome::Value(Property::Display(crate::contracts::Display::InlineBlock))
             }
+            Some("grid") if rules == crate::contracts::BoxWidthRules::Admitted => {
+
+
+                Outcome::Translated {
+                    property: Property::DisplayGrid,
+                    what: "display: grid declared. Where applied, cards fill equal columns. With automatic repetition, minima may shrink to keep cards on the page. Rows stack for missing or narrow tracks, nested grids or rows taller than a page".to_owned(),
+                }
+            }
+            Some("inline-grid") if rules == crate::contracts::BoxWidthRules::Admitted => {
+                Outcome::Refused("display: inline-grid".to_owned())
+            }
             Some("flex") => Outcome::Value(Property::Display(crate::contracts::Display::Flex)),
             Some("inline-flex") => {
                 Outcome::Value(Property::Display(crate::contracts::Display::InlineFlex))
@@ -249,6 +447,9 @@ fn value_of(
             Some("-webkit-box" | "-webkit-flex" | "-ms-flexbox") => {
                 Outcome::Refused("display: legacy flex dialect".to_owned())
             }
+
+
+
 
             Some("table" | "inline-table") => {
                 Outcome::Value(Property::Display(crate::contracts::Display::Table))
@@ -273,6 +474,7 @@ fn value_of(
             Some("right" | "end") => Outcome::Value(Property::TextAlign(TextAlign::Right)),
             Some("center") => Outcome::Value(Property::TextAlign(TextAlign::Center)),
             Some("justify") => Outcome::Value(Property::TextAlign(TextAlign::Justify)),
+            Some("match-parent") => Outcome::Value(Property::TextAlignMatchParent),
             _ => Outcome::Malformed,
         },
         "font-family" => super::super::font_family::parse(parser),
@@ -283,14 +485,22 @@ fn value_of(
         "font-style" => match keyword(parser).as_deref() {
             Some("normal") => Outcome::Value(Property::FontStyle(FontStyle::Normal)),
 
+
+
             Some("italic" | "oblique") => Outcome::Value(Property::FontStyle(FontStyle::Italic)),
             _ => Outcome::Malformed,
         },
-        "background" | "background-image" | "background-color" => background(name, parser),
-        "color" => match border::colour(parser, COLOR_NAMING) {
+        "background" | "background-image" | "background-color" => background(name, parser, rules),
+        "color" => match super::super::colour_function::translucent(parser) {
+            Ok((colour, alpha)) => Outcome::Translated {
+                property: Property::ColorTranslucent { colour, alpha },
+                what: "color: a colour with alpha is drawn as the opaque colour it shows as over the surface behind the text".to_owned(),
+            },
+            Err(()) => match border::colour(parser, COLOR_NAMING) {
             border::Colour::Used(specified) => Outcome::Value(Property::Color(specified)),
             border::Colour::Refused(what) => Outcome::Refused(what),
             border::Colour::Malformed => Outcome::Malformed,
+            },
         },
         _ => Outcome::Unknown,
     }
@@ -322,41 +532,38 @@ impl RuleBodyItemParser<'_, (), ()> for Collector {
     }
 }
 
+fn math_length(
+    name: &str,
+    parser: &mut cssparser::Parser<'_, '_>,
+) -> Option<crate::contracts::Spacing> {
+    let Quantity::Length(SpecifiedLength::Linear(value)) =
+        calc::parse_block(parser, calc::function(name)?).ok()?
+    else {
+        return None;
+    };
+    Some(value)
+}
+
 pub(crate) fn parse_length_value(
     parser: &mut cssparser::Parser<'_, '_>,
 ) -> Result<crate::contracts::Spacing, cssparser::ParseError<'static, ()>> {
-    let token = parser.next().map_err(|_| cssparser::ParseError {
-        kind: cssparser::ParseErrorKind::Custom(()),
-        location: cssparser::SourceLocation { line: 0, column: 0 },
-    })?;
     let fail = || cssparser::ParseError {
         kind: cssparser::ParseErrorKind::Custom(()),
         location: cssparser::SourceLocation { line: 0, column: 0 },
     };
+    let token = parser.next().map_err(|_| fail())?.clone();
 
-    let spacing = if let cssparser::Token::Dimension { value, unit, .. } = token {
-        match unit.to_ascii_lowercase().as_str() {
-            "em" if value.abs() <= MAX_LENGTH_POINTS => {
-                return Ok(crate::contracts::Spacing::em(*value));
-            }
-            "pt" => *value,
-            "px" => *value * 72.0 / 96.0,
-            "in" => *value * 72.0,
-            "cm" => *value * 72.0 / 2.54,
-            "mm" => *value * 72.0 / 25.4,
-            _ => return Err(fail()),
-        }
-    } else if matches!(token, cssparser::Token::Number { value, .. } if *value == 0.0) {
-        0.0
-    } else {
-        return Err(fail());
-    };
-
-    if spacing.is_finite() && spacing.abs() <= MAX_LENGTH_POINTS {
-        Ok(crate::contracts::Spacing::points(spacing))
-    } else {
-        Err(fail())
+    if let cssparser::Token::Dimension { value, unit, .. } = &token {
+        return super::super::calc::length_of(*value, unit).ok_or_else(fail);
     }
+    if let cssparser::Token::Function(name) = &token {
+        return math_length(name, parser).ok_or(fail());
+    }
+
+    if matches!(token, cssparser::Token::Number { value, .. } if value == 0.0) {
+        return Ok(crate::contracts::Spacing::points(0.0));
+    }
+    Err(fail())
 }
 
 fn take_important(parser: &mut cssparser::Parser<'_, '_>) -> bool {
@@ -368,7 +575,7 @@ fn take_important(parser: &mut cssparser::Parser<'_, '_>) -> bool {
         .is_ok()
 }
 
-fn parse_font_size(
+pub(crate) fn parse_font_size(
     parser: &mut cssparser::Parser<'_, '_>,
 ) -> Result<crate::contracts::Spacing, ()> {
     use crate::contracts::Spacing;
@@ -379,25 +586,17 @@ fn parse_font_size(
         return Ok(Spacing::em(percentage));
     }
     let token = parser.next().map_err(|_| ())?.clone();
-    let cssparser::Token::Dimension { value, unit, .. } = token else {
-        return Err(());
-    };
-    let points = match unit.to_ascii_lowercase().as_str() {
-        "pt" => value,
-
-        "px" => value * 72.0 / 96.0,
-        "in" => value * 72.0,
-        "cm" => value * 72.0 / 2.54,
-        "mm" => value * 72.0 / 25.4,
-
-        "em" if value.abs() <= MAX_LENGTH_POINTS => return Ok(Spacing::em(value)),
-        _ => return Err(()),
-    };
-    if points.is_finite() && points.abs() <= MAX_LENGTH_POINTS {
-        Ok(Spacing::points(points))
-    } else {
-        Err(())
+    if let cssparser::Token::Ident(word) = &token {
+        return super::super::font_size_keyword::spacing_of(word).ok_or(());
     }
+
+    if let cssparser::Token::Dimension { value, unit, .. } = &token {
+        return super::super::calc::length_of(*value, unit).ok_or(());
+    }
+    if let cssparser::Token::Function(name) = &token {
+        return math_length(name, parser).ok_or(());
+    }
+    Err(())
 }
 
 pub(crate) fn parse_width(
@@ -417,7 +616,7 @@ pub(crate) fn parse_width(
         return Ok(Width::Percent(percentage));
     }
     let spacing = parser.try_parse(parse_length_value).map_err(|_| ())?;
-    if spacing.points < 0.0 || spacing.em < 0.0 {
+    if spacing.is_negative() {
         return Err(());
     }
     Ok(Width::Fixed(spacing))
@@ -442,7 +641,7 @@ fn parse_count_integer(parser: &mut cssparser::Parser<'_, '_>) -> Result<u32, ()
 }
 
 fn is_zero_length(spacing: crate::contracts::Spacing) -> bool {
-    spacing.points == 0.0 && spacing.em == 0.0
+    spacing.is_zero()
 }
 
 fn column_width_outcome(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
@@ -529,26 +728,44 @@ fn columns_outcome(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
     }
 }
 
-fn parse_line_height(
+pub(crate) fn parse_line_height(
     parser: &mut cssparser::Parser<'_, '_>,
-) -> Result<crate::contracts::Spacing, ()> {
-    use crate::contracts::Spacing;
+) -> Result<DeclaredLineHeight, ()> {
     if parser
         .try_parse(|p| p.expect_ident_matching("normal"))
         .is_ok()
     {
-        return Ok(Spacing::em(NORMAL_LINE_HEIGHT));
+        return Ok(DeclaredLineHeight::Factor(NORMAL_LINE_HEIGHT));
     }
+    let factor = |number: f32| {
+        (number.is_finite() && (0.0..=MAX_LENGTH_POINTS).contains(&number))
+            .then_some(DeclaredLineHeight::Factor(number))
+            .ok_or(())
+    };
     if let Ok(number) = parser.try_parse(cssparser::Parser::expect_number) {
-        if number < 0.0 {
-            return Err(());
-        }
-        return Ok(Spacing::em(number));
+        return factor(number);
     }
-    parser.try_parse(parse_length_value).map_err(|_| ())
+    if let Ok(fraction) = parser.try_parse(cssparser::Parser::expect_percentage) {
+        return factor(fraction);
+    }
+    let length = if let Ok(word) = parser.try_parse(|p| p.expect_function().cloned()) {
+        match calc::parse_block(parser, calc::function(&word).ok_or(())?).map_err(|_| ())? {
+            Quantity::Number(number) => return factor(number),
+            Quantity::Length(SpecifiedLength::Linear(length)) => length,
+            Quantity::Length(SpecifiedLength::Pair(..) | SpecifiedLength::Scale(..)) => {
+                return Err(());
+            }
+        }
+    } else {
+        parser.try_parse(parse_length_value).map_err(|_| ())?
+    };
+
+    (!length.is_negative())
+        .then_some(DeclaredLineHeight::Length(length))
+        .ok_or(())
 }
 
-fn parse_font_weight(
+pub(crate) fn parse_font_weight(
     parser: &mut cssparser::Parser<'_, '_>,
 ) -> Result<crate::contracts::FontWeight, ()> {
     use crate::contracts::FontWeight;
@@ -560,8 +777,8 @@ fn parse_font_weight(
     )]
     match token {
         cssparser::Token::Ident(ident) => match ident.to_ascii_lowercase().as_str() {
-            "normal" => Ok(FontWeight::Normal),
-            "bold" => Ok(FontWeight::Bold),
+            "normal" | "lighter" => Ok(FontWeight::Normal),
+            "bold" | "bolder" => Ok(FontWeight::Bold),
             _ => Err(()),
         },
         cssparser::Token::Number { value, .. } => {
@@ -586,10 +803,64 @@ fn unhonourable(parser: &mut cssparser::Parser<'_, '_>, what: &str) -> Outcome {
     )))
 }
 
-fn background(name: &str, parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
+fn background(
+    name: &str,
+    parser: &mut cssparser::Parser<'_, '_>,
+    rules: crate::contracts::BoxWidthRules,
+) -> Outcome {
+    if rules == crate::contracts::BoxWidthRules::Admitted && name != "background-color" {
+        let reset = parser
+            .try_parse(|p| {
+                let word = p.expect_ident().map_err(|_| ())?;
+                if !(word.eq_ignore_ascii_case("none")
+                    || (name == "background" && word.eq_ignore_ascii_case("transparent")))
+                    || !super::super::colour_function::nothing_but_important_left(p)
+                {
+                    return Err(());
+                }
+                Ok(())
+            })
+            .is_ok();
+        if name == "background-image" {
+            if !reset {
+                while parser.next().is_ok() {}
+            }
+            return Outcome::Value(Property::BackgroundImage(
+                (!reset).then(|| "background-image".to_owned()),
+            ));
+        }
+        if name == "background" {
+            if reset {
+                return Outcome::Value(Property::BackgroundReset);
+            }
+            let result = background_value(name, parser);
+            return if let Outcome::Value(Property::Background(value)) = result {
+                Outcome::Value(Property::BackgroundShorthand(value))
+            } else {
+                result
+            };
+        }
+    }
+    background_value(name, parser)
+}
+
+fn background_value(name: &str, parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
+    if matches!(name, "background" | "background-color")
+        && let Ok((colour, alpha)) = super::super::colour_function::translucent(parser)
+    {
+        return Outcome::Value(Property::Background(if alpha <= 0.0 {
+            BackgroundValue::Transparent
+        } else {
+            BackgroundValue::Translucent { colour, alpha }
+        }));
+    }
     match name {
         "background" => match parser.try_parse(|p| match border::colour(p, BACKGROUND_NAMING) {
-            border::Colour::Used(specified) if p.is_exhausted() => Ok(specified),
+            border::Colour::Used(specified)
+                if super::super::colour_function::nothing_but_important_left(p) =>
+            {
+                Ok(specified)
+            }
 
             border::Colour::Used(_) | border::Colour::Refused(_) | border::Colour::Malformed => {
                 Err(())

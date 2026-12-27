@@ -391,6 +391,7 @@ pub(crate) enum PlacedFurniture {
         face: crate::metrics::Face,
         positioned: Option<crate::contracts::PositionedRun>,
         colour: Rgb,
+        tracking: crate::contracts::Tracking,
     },
     Rule {
         x: Length,

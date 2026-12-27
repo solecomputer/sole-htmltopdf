@@ -43,6 +43,27 @@ impl Intrinsic {
 
         let gap = node.flex_container.column_gap.resolve(0.0);
         let mut row = Self { min: 0.0, max: 0.0 };
+
+        if let crate::contracts::FlexWrap::Grid(count) = node.flex_container.wrap {
+            let (limit, preferred) = match count {
+                crate::contracts::GridTracks::Fixed(n) => (n.get(), 0.0),
+                crate::contracts::GridTracks::Fit(minimum)
+                | crate::contracts::GridTracks::Fill(minimum) => (1, minimum.get()),
+            };
+            let mut occupied = 0_u16;
+            for card in node.children.iter().filter(|child| is_flex_item(child)) {
+                occupied = occupied.saturating_add(1).min(limit);
+                row.absorb(Self::content_of(card).plus_margins(card));
+            }
+
+            let gutters = gap * f32::from(occupied.saturating_sub(1));
+
+            if occupied > 0 || matches!(count, crate::contracts::GridTracks::Fill(_)) {
+                row.max = (row.max * f32::from(occupied) + gutters).max(preferred);
+            }
+            row.absorb(own);
+            return row;
+        }
         let items = node
             .children
             .iter()
@@ -77,6 +98,8 @@ impl Intrinsic {
 
             marks: node.marks.clone(),
             white_space: node.white_space,
+            tab_size: node.tab_size,
+            word_wrap: node.word_wrap,
 
             link: node.link.clone(),
             face: node.face,
@@ -84,7 +107,9 @@ impl Intrinsic {
             authored_face: node.authored_face.clone(),
             font_size: node.font_size,
             line_height: node.line_height,
+            text_indent: 0.0,
             text_align: node.text_align,
+            text_align_last: node.text_align_last,
             colour: node.colour,
             surface: node.surface,
 
@@ -118,6 +143,7 @@ impl Intrinsic {
                     None,
                     node.width,
                     node.max_width,
+                    node.picture_style,
                     node.font_size,
                 );
                 inline.push_run(super::inline::run_of(&style, picture));
@@ -129,6 +155,7 @@ impl Intrinsic {
                     None,
                     node.width,
                     node.max_width,
+                    node.picture_style,
                     node.font_size,
                 );
                 inline.push_run(super::inline::run_of(&style, picture));
@@ -227,7 +254,12 @@ impl Intrinsic {
             } else {
                 narrowest
             };
-            min = min.max(unbroken - token.hang);
+
+            min = min.max(
+                token
+                    .anywhere_minimum(runs)
+                    .unwrap_or(unbroken - token.hang),
+            );
 
             if token.space_before && max > 0.0 {
                 max += token.space_advance;

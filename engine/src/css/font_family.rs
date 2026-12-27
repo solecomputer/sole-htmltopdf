@@ -73,7 +73,8 @@ fn family_list(parser: &mut cssparser::Parser<'_, '_>) -> Result<Vec<String>, ()
             return Err(());
         }
         families.push(name);
-        if parser.expect_comma().is_err() {
+
+        if parser.try_parse(cssparser::Parser::expect_comma).is_err() {
             break;
         }
     }

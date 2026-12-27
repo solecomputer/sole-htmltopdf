@@ -15,6 +15,13 @@ pub(super) fn value_of(name: &str, parser: &mut cssparser::Parser<'_, '_>) -> Op
         "pre" => WhiteSpace::Pre,
         "pre-wrap" => WhiteSpace::PreWrap,
         "pre-line" => WhiteSpace::PreLine,
+
+        "break-spaces" => {
+            return Some(Outcome::Translated {
+                property: Property::WhiteSpace(WhiteSpace::PreWrap),
+                what: "white-space: break-spaces is set as pre-wrap, so spaces at a line end hang instead of taking room".to_owned(),
+            });
+        }
         other => return Some(Outcome::Refused(format!("{name}: {other}"))),
     };
     Some(Outcome::Value(Property::WhiteSpace(value)))

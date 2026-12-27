@@ -3,6 +3,8 @@ use crate::Length;
 
 const SUPERSCRIPT_RAISE: f32 = 0.33;
 
+const MIDDLE_ABOVE_BASELINE: f32 = 0.25;
+
 const SUBSCRIPT_DROP: f32 = 0.2;
 
 const LINE_THICKNESS: f32 = 0.05;
@@ -73,14 +75,29 @@ pub(crate) struct LineStyle {
     pub(crate) colour: Rgb,
     pub(crate) style: DecorationStyle,
     pub(crate) thickness: Option<Length>,
+
+    pub(crate) underline_offset: Option<Length>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+impl LineStyle {
+    fn faded(self, fade: super::Fade) -> Self {
+        Self {
+            colour: fade.ink(self.colour),
+            ..self
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) enum VerticalAlign {
     #[default]
     Baseline,
     Sub,
     Super,
+
+    Raise(crate::contracts::Spacing),
+
+    RaisePercent(f32),
 
     Top,
     Middle,
@@ -95,7 +112,17 @@ pub(crate) struct TextMarks {
 
     pub(crate) raise: f32,
 
+    pub(crate) middle: Option<f32>,
+
     shape: Option<MarkerShape>,
+
+    hidden: bool,
+
+    opacity: super::Opacity,
+
+    pub(crate) tracking: super::Tracking,
+
+    pub(crate) shadow: Option<TextShadow>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -110,7 +137,19 @@ impl TextMarks {
         self.lines.as_deref().copied().unwrap_or_default()
     }
 
+    fn drawn_lines(&self) -> Lines {
+        if self.hidden {
+            Lines::default()
+        } else {
+            self.lines()
+        }
+    }
+
     #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is one fact the cascade has already settled for this element; a bundle would be a struct built only to be taken apart here"
+    )]
     pub(crate) fn of_child(
         &self,
         drawn: DecorationLines,
@@ -119,7 +158,18 @@ impl TextMarks {
         align: VerticalAlign,
         display: Display,
         parent_size: FontSize,
+        own_size: FontSize,
+        line_height: crate::contracts::Spacing,
+        paints: bool,
+        tracking: super::Tracking,
+        fade: super::Fade,
+        step: super::Fade,
     ) -> Self {
+        let style = LineStyle {
+            colour: fade.ink(style.colour),
+            ..style
+        };
+        let highlight = highlight.map(|colour| fade.ink(colour));
         let own = match align {
             VerticalAlign::Baseline
             | VerticalAlign::Top
@@ -127,8 +177,23 @@ impl TextMarks {
             | VerticalAlign::Bottom => 0.0,
             VerticalAlign::Sub => -SUBSCRIPT_DROP * parent_size.get(),
             VerticalAlign::Super => SUPERSCRIPT_RAISE * parent_size.get(),
+
+            VerticalAlign::Raise(spacing) => spacing
+                .resolve(own_size)
+                .map_or(0.0, super::measure::Length::get),
+            VerticalAlign::RaisePercent(percent) => {
+                percent
+                    * line_height
+                        .resolve(own_size)
+                        .map_or(0.0, super::measure::Length::get)
+            }
         };
         let inherited = self.lines();
+        let inherited = Lines {
+            underline: inherited.underline.map(|line| line.faded(step)),
+            overline: inherited.overline.map(|line| line.faded(step)),
+            line_through: inherited.line_through.map(|line| line.faded(step)),
+        };
         let lines = Lines {
             underline: if drawn.underline {
                 Some(style)
@@ -149,7 +214,16 @@ impl TextMarks {
         Self {
             lines: (lines != Lines::default()).then(|| Box::new(lines)),
             shape: None,
-            highlight: highlight.or(self.highlight.filter(|_| display == Display::Inline)),
+            middle: (display == Display::Inline && align == VerticalAlign::Middle)
+                .then(|| MIDDLE_ABOVE_BASELINE * parent_size.get()),
+
+            highlight: highlight
+                .filter(|_| paints)
+                .or(self.highlight.filter(|_| display == Display::Inline)),
+            hidden: !paints,
+            opacity: fade.weight(),
+            tracking,
+            shadow: None,
             raise: if display == Display::Inline {
                 self.raise + own
             } else {
@@ -167,6 +241,22 @@ impl TextMarks {
     }
 
     #[must_use]
+    pub(crate) const fn opacity(&self) -> super::Opacity {
+        self.opacity
+    }
+
+    #[must_use]
+    pub(crate) const fn paints(&self) -> bool {
+        !self.hidden
+    }
+
+    #[must_use]
+    pub(crate) fn hidden_if(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    #[must_use]
     pub(crate) fn draws_a_shape(&self) -> bool {
         self.shape.is_some()
     }
@@ -176,7 +266,8 @@ impl TextMarks {
         let short = closing.map_or(width, |(_, space)| width - space);
         let length = |continues: bool| if continues { width } else { short };
         let lines = self.lines();
-        let other_lines = closing.map(|(other, _)| other.lines());
+
+        let other_lines = closing.map(|(other, _)| other.drawn_lines());
         let underline = stretch(
             lines.underline,
             length(other_lines.is_none_or(|other| other.underline.is_some())),
@@ -194,12 +285,16 @@ impl TextMarks {
             length(closing.is_none_or(|(other, _)| other.highlight == self.highlight)),
         );
         let shape = self.shape.map(|shape| (shape, width));
+
+        let shadow = self.shadow.filter(|_| !self.hidden);
         (underline.is_some()
             || overline.is_some()
             || line_through.is_some()
             || highlight.is_some()
-            || shape.is_some())
+            || shape.is_some()
+            || shadow.is_some())
         .then_some(TextRules {
+            shadow,
             underline,
             overline,
             line_through,
@@ -213,8 +308,32 @@ fn stretch<T>(value: Option<T>, length: f32) -> Option<(T, f32)> {
     value.filter(|_| length > 0.0).map(|value| (value, length))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TextShadow {
+    pub(crate) dx: f32,
+
+    pub(crate) dy: f32,
+    pub(crate) colour: Rgb,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ShadowInk {
+    Current,
+    Opaque(Rgb),
+
+    Translucent { colour: Rgb, alpha: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TextShadowSpec {
+    pub(crate) dx: crate::contracts::Spacing,
+    pub(crate) dy: crate::contracts::Spacing,
+    pub(crate) ink: ShadowInk,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TextRules {
+    shadow: Option<TextShadow>,
     underline: Option<(LineStyle, f32)>,
     overline: Option<(LineStyle, f32)>,
     line_through: Option<(LineStyle, f32)>,
@@ -260,6 +379,11 @@ impl TextRules {
     }
 
     #[must_use]
+    pub(crate) fn shadow(&self) -> Option<TextShadow> {
+        self.shadow
+    }
+
+    #[must_use]
     pub(crate) fn behind(&self, size: f32) -> Option<Strip> {
         self.highlight.map(|(colour, width)| Strip {
             below_baseline: -HIGHLIGHT_ABOVE * size,
@@ -272,13 +396,22 @@ impl TextRules {
 
     pub(crate) fn marks(&self, size: f32) -> impl Iterator<Item = Mark> {
         [
-            (self.overline, -OVERLINE_ABOVE, [0.0, -2.0], -0.5),
-            (self.underline, UNDERLINE_BELOW, [0.0, 2.0], 0.5),
-            (self.line_through, -STRIKE_ABOVE, [-1.0, 1.0], 0.0),
+            (self.overline, -OVERLINE_ABOVE, [0.0, -2.0], -0.5, false),
+            (self.underline, UNDERLINE_BELOW, [0.0, 2.0], 0.5, true),
+            (self.line_through, -STRIKE_ABOVE, [-1.0, 1.0], 0.0, false),
         ]
         .into_iter()
-        .filter_map(move |(line, centre, rows, lift)| {
-            line.map(|(style, width)| line_marks(style, width, centre * size, rows, lift, size))
+        .filter_map(move |(line, centre, rows, lift, underline)| {
+            line.map(|(style, width)| {
+                let centre = match style.underline_offset {
+                    Some(offset) if underline => {
+                        offset.get()
+                            + style.thickness.map_or(LINE_THICKNESS * size, Length::get) / 2.0
+                    }
+                    Some(_) | None => centre * size,
+                };
+                line_marks(style, width, centre, rows, lift, size)
+            })
         })
         .flatten()
     }

@@ -149,9 +149,11 @@ pub(crate) fn stamp_furniture(
 }
 
 fn name_undrawable_ink(band: &'static str, ink: &BandInk, warnings: &mut Vec<Warning>) {
+    if ink.rounded > 0 {
+        warnings.push(crate::contracts::Warning::BorderRadiusNotDrawn { count: ink.rounded });
+    }
     for (kind, count) in [
         ("a background", ink.backgrounds),
-        ("borders", ink.borders),
         ("table geometry", ink.tables),
     ] {
         if count > 0 {
@@ -526,7 +528,8 @@ fn seed_for(band: Option<&crate::contracts::MarginBand>) -> Option<crate::contra
 #[derive(Debug, Default)]
 struct BandInk {
     backgrounds: usize,
-    borders: usize,
+
+    rounded: usize,
     tables: usize,
 }
 
@@ -535,8 +538,8 @@ fn survey_band_ink(node: &crate::contracts::BoxNode, seen: &mut BandInk) {
         seen.backgrounds = seen.backgrounds.saturating_add(1);
     }
 
-    if node.border.any() {
-        seen.borders = seen.borders.saturating_add(1);
+    if node.border.any() && !node.border_radius.is_square() {
+        seen.rounded = seen.rounded.saturating_add(1);
     }
     if matches!(
         node.display,

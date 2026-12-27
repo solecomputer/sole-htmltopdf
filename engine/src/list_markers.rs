@@ -2,6 +2,12 @@ use crate::contracts::ListStyleType;
 
 const ROMAN_LIMIT: i32 = 3999;
 
+const LATIN: &str = "abcdefghijklmnopqrstuvwxyz";
+
+const GREEK: &str = "αβγδεζηθικλμνξοπρστυφχψω";
+
+const DECIMAL_PAD_WIDTH: usize = 2;
+
 pub(crate) struct Numbering {
     next: i32,
     step: i32,
@@ -36,39 +42,62 @@ pub(crate) fn shape(kind: ListStyleType) -> Option<crate::contracts::MarkerShape
         ListStyleType::None
         | ListStyleType::Disc
         | ListStyleType::Decimal
+        | ListStyleType::DecimalLeadingZero
         | ListStyleType::LowerAlpha
         | ListStyleType::UpperAlpha
+        | ListStyleType::LowerGreek
         | ListStyleType::LowerRoman
         | ListStyleType::UpperRoman => None,
     }
 }
 
+#[must_use]
 pub(crate) fn text(kind: ListStyleType, number: i32) -> Option<String> {
-    let digits = || format!("{number}.");
-    Some(match kind {
-        ListStyleType::None => return None,
+    match kind {
+        ListStyleType::None => None,
+        ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square => {
+            Some(numeral(kind, number))
+        }
+        ListStyleType::Decimal
+        | ListStyleType::DecimalLeadingZero
+        | ListStyleType::LowerAlpha
+        | ListStyleType::UpperAlpha
+        | ListStyleType::LowerGreek
+        | ListStyleType::LowerRoman
+        | ListStyleType::UpperRoman => Some(format!("{}.", numeral(kind, number))),
+    }
+}
+
+#[must_use]
+pub(crate) fn numeral(kind: ListStyleType, number: i32) -> String {
+    let digits = || number.to_string();
+    match kind {
+        ListStyleType::None => String::new(),
         ListStyleType::Disc => "\u{2022}".to_owned(),
         ListStyleType::Circle => "\u{25e6}".to_owned(),
         ListStyleType::Square => "\u{25aa}".to_owned(),
         ListStyleType::Decimal => digits(),
-        ListStyleType::LowerAlpha => letters(number).map_or_else(digits, |s| format!("{s}.")),
+
+        ListStyleType::DecimalLeadingZero => format!("{number:0DECIMAL_PAD_WIDTH$}"),
+        ListStyleType::LowerAlpha => letters(number, LATIN).unwrap_or_else(digits),
         ListStyleType::UpperAlpha => {
-            letters(number).map_or_else(digits, |s| format!("{}.", s.to_ascii_uppercase()))
+            letters(number, LATIN).map_or_else(digits, |s| s.to_ascii_uppercase())
         }
-        ListStyleType::LowerRoman => roman(number).map_or_else(digits, |s| format!("{s}.")),
-        ListStyleType::UpperRoman => {
-            roman(number).map_or_else(digits, |s| format!("{}.", s.to_ascii_uppercase()))
-        }
-    })
+        ListStyleType::LowerGreek => letters(number, GREEK).unwrap_or_else(digits),
+        ListStyleType::LowerRoman => roman(number).unwrap_or_else(digits),
+        ListStyleType::UpperRoman => roman(number).map_or_else(digits, |s| s.to_ascii_uppercase()),
+    }
 }
 
-fn letters(number: i32) -> Option<String> {
-    let mut left = u32::try_from(number).ok().filter(|n| *n > 0)?;
+#[must_use]
+fn letters(number: i32, alphabet: &str) -> Option<String> {
+    let mut left = usize::try_from(number).ok().filter(|n| *n > 0)?;
+    let radix = std::num::NonZeroUsize::new(alphabet.chars().count())?.get();
     let mut reversed = Vec::new();
     while left > 0 {
         left -= 1;
-        reversed.push(char::from_u32(u32::from('a') + left % 26)?);
-        left /= 26;
+        reversed.push(alphabet.chars().nth(left % radix)?);
+        left /= radix;
     }
     Some(reversed.into_iter().rev().collect())
 }

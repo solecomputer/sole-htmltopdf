@@ -46,6 +46,9 @@ the target and that parent. Singleton input keeps its previous read policy.
 No per-object options or resource deduplication is promised. Unsupported options are reported and either skipped
 or refused; --extended-help lists every disposition.
 
+Modern print rendering is the default. Use --emulation for the partial
+wkhtmltopdf 0.12.6 profile. The --quirks alias is deprecated. Use --emulation.
+
 Common accepted options: --page-size, --page-width, --page-height, --orientation,
   --margin-top/-bottom/-left/-right (-T/-B/-L/-R), --encoding, --title,
   --zoom, --dpi/-d, --quiet/-q, --enable-local-file-access, --disable-local-file-access.
@@ -58,7 +61,7 @@ page count can change. The page furniture does not move with it.
 intended-device density for CSS resolution queries, multiplied by zoom.
 Without it, vector output has infinite resolution. CSS lengths, image samples
 and PDF vector precision stay unchanged. Prefixed pixel-ratio queries and
-legacy DPI mapping are not implemented; --quirks reports --dpi as unsupported.
+legacy DPI mapping are not implemented; --emulation reports --dpi as unsupported.
 
 --user-style-sheet <path> supplies one local UTF-8 user-origin body stylesheet.
 The last value wins; an empty value clears it. Normal user rules yield to
@@ -133,7 +136,7 @@ fn extended_help() -> String {
             flags::Disposition::Refused(reason) => format!("refused: {reason}"),
 
             flags::Disposition::ModeDependent { modern, emulation } => {
-                format!("without --quirks: {modern}; with --quirks: {emulation}")
+                format!("without --emulation: {modern}; with --emulation: {emulation}")
             }
         };
         let _ = writeln!(out, "  {spelling:<46}{disposition}");

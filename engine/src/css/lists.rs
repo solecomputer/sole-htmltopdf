@@ -2,14 +2,16 @@ use super::contracts::Property;
 use super::declarations::Outcome;
 use crate::contracts::{ListImage, ListPosition, ListStyleType};
 
-fn kind(word: &str) -> Option<ListStyleType> {
+pub(super) fn kind(word: &str) -> Option<ListStyleType> {
     Some(match word {
         "disc" => ListStyleType::Disc,
         "circle" => ListStyleType::Circle,
         "square" => ListStyleType::Square,
         "decimal" => ListStyleType::Decimal,
+        "decimal-leading-zero" => ListStyleType::DecimalLeadingZero,
         "lower-alpha" | "lower-latin" => ListStyleType::LowerAlpha,
         "upper-alpha" | "upper-latin" => ListStyleType::UpperAlpha,
+        "lower-greek" => ListStyleType::LowerGreek,
         "lower-roman" => ListStyleType::LowerRoman,
         "upper-roman" => ListStyleType::UpperRoman,
         "none" => ListStyleType::None,

@@ -40,36 +40,68 @@ impl precomputed_hash::PrecomputedHash for CssText {
 pub(crate) struct Flavour;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum NoPseudoClass {}
+pub(crate) enum PseudoClass {
+    Link,
+    AnyLink,
+    Visited,
+    Lang(Vec<String>),
+    Dir(String),
+}
 
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub(crate) enum NoPseudoElement {}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum PseudoElement {
+    Before,
+    After,
+}
 
-impl ToCss for NoPseudoClass {
-    fn to_css<W: fmt::Write>(&self, _: &mut W) -> fmt::Result {
-        match *self {}
+impl ToCss for PseudoClass {
+    fn to_css<W: fmt::Write>(&self, dest: &mut W) -> fmt::Result {
+        let text = match self {
+            Self::Link => ":link",
+            Self::AnyLink => ":any-link",
+            Self::Visited => ":visited",
+            Self::Lang(ranges) => {
+                dest.write_str(":lang(")?;
+                for (index, range) in ranges.iter().enumerate() {
+                    if index != 0 {
+                        dest.write_str(", ")?;
+                    }
+                    cssparser::serialize_string(range, dest)?;
+                }
+                ")"
+            }
+            Self::Dir(value) => {
+                dest.write_str(":dir(")?;
+                cssparser::serialize_identifier(value, dest)?;
+                ")"
+            }
+        };
+        dest.write_str(text)
     }
 }
 
-impl ToCss for NoPseudoElement {
-    fn to_css<W: fmt::Write>(&self, _: &mut W) -> fmt::Result {
-        match *self {}
+impl ToCss for PseudoElement {
+    fn to_css<W: fmt::Write>(&self, dest: &mut W) -> fmt::Result {
+        dest.write_str(match self {
+            Self::Before => "::before",
+            Self::After => "::after",
+        })
     }
 }
 
-impl selectors::parser::NonTSPseudoClass for NoPseudoClass {
+impl selectors::parser::NonTSPseudoClass for PseudoClass {
     type Impl = Flavour;
 
     fn is_active_or_hover(&self) -> bool {
-        match *self {}
+        false
     }
 
     fn is_user_action_state(&self) -> bool {
-        match *self {}
+        false
     }
 }
 
-impl selectors::parser::PseudoElement for NoPseudoElement {
+impl selectors::parser::PseudoElement for PseudoElement {
     type Impl = Flavour;
 }
 
@@ -82,23 +114,76 @@ impl SelectorImpl for Flavour {
     type NamespacePrefix = CssText;
     type BorrowedNamespaceUrl = CssText;
     type BorrowedLocalName = CssText;
-    type NonTSPseudoClass = NoPseudoClass;
-    type PseudoElement = NoPseudoElement;
+    type NonTSPseudoClass = PseudoClass;
+    type PseudoElement = PseudoElement;
 }
 
-pub(crate) struct Grammar;
+#[derive(Default)]
+pub(crate) struct Grammar {
+    refused: std::cell::Cell<bool>,
+}
 
 impl<'i> selectors::parser::Parser<'i> for Grammar {
     type Impl = Flavour;
     type Error = SelectorParseErrorKind<'i>;
 
+    fn parse_is_and_where(&self) -> bool {
+        true
+    }
+
+    fn parse_has(&self) -> bool {
+        true
+    }
+
+    fn parse_nth_child_of(&self) -> bool {
+        true
+    }
+
     fn parse_non_ts_pseudo_class(
         &self,
         location: SourceLocation,
         name: CowRcStr<'i>,
-    ) -> Result<NoPseudoClass, cssparser::ParseError<'i, Self::Error>> {
+    ) -> Result<PseudoClass, cssparser::ParseError<'i, Self::Error>> {
+        if name.eq_ignore_ascii_case("link") {
+            return Ok(PseudoClass::Link);
+        }
+        if name.eq_ignore_ascii_case("any-link") {
+            return Ok(PseudoClass::AnyLink);
+        }
+        if name.eq_ignore_ascii_case("visited") {
+            return Ok(PseudoClass::Visited);
+        }
+        self.refused.set(true);
         Err(
             location.new_custom_error(SelectorParseErrorKind::UnsupportedPseudoClassOrElement(
+                name,
+            )),
+        )
+    }
+
+    fn parse_non_ts_functional_pseudo_class<'t>(
+        &self,
+        name: CowRcStr<'i>,
+        parser: &mut cssparser::Parser<'i, 't>,
+        _after_part: bool,
+    ) -> Result<PseudoClass, cssparser::ParseError<'i, Self::Error>> {
+        if name.eq_ignore_ascii_case("lang") {
+            if let Ok(ranges) = parser.parse_comma_separated(|part| {
+                Ok::<_, cssparser::ParseError<'i, Self::Error>>(
+                    part.expect_ident_or_string()?.to_string(),
+                )
+            }) {
+                return Ok(PseudoClass::Lang(ranges));
+            }
+        } else if name.eq_ignore_ascii_case("dir")
+            && let Ok(value) = parser.expect_ident().map(|word| word.to_ascii_lowercase())
+            && parser.is_exhausted()
+        {
+            return Ok(PseudoClass::Dir(value));
+        }
+        self.refused.set(true);
+        Err(
+            parser.new_custom_error(SelectorParseErrorKind::UnsupportedPseudoClassOrElement(
                 name,
             )),
         )
@@ -108,12 +193,19 @@ impl<'i> selectors::parser::Parser<'i> for Grammar {
         &self,
         location: SourceLocation,
         name: CowRcStr<'i>,
-    ) -> Result<NoPseudoElement, cssparser::ParseError<'i, Self::Error>> {
-        Err(
-            location.new_custom_error(SelectorParseErrorKind::UnsupportedPseudoClassOrElement(
-                name,
-            )),
-        )
+    ) -> Result<PseudoElement, cssparser::ParseError<'i, Self::Error>> {
+        if name.eq_ignore_ascii_case("before") {
+            Ok(PseudoElement::Before)
+        } else if name.eq_ignore_ascii_case("after") {
+            Ok(PseudoElement::After)
+        } else {
+            self.refused.set(true);
+            Err(
+                location.new_custom_error(SelectorParseErrorKind::UnsupportedPseudoClassOrElement(
+                    name,
+                )),
+            )
+        }
     }
 }
 
@@ -122,13 +214,177 @@ pub(crate) type SelectorList = selectors::SelectorList<Flavour>;
 pub(crate) fn parse_list(source: &str) -> Result<SelectorList, ()> {
     let mut input = cssparser::ParserInput::new(source);
     let mut parser = cssparser::Parser::new(&mut input);
-    selectors::SelectorList::parse(&Grammar, &mut parser, ParseRelative::No).map_err(|_| ())
+
+    let mut depth = 0_u32;
+    let mut previous = ' ';
+    for current in source.chars() {
+        match current {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            ':' if depth > 0 && previous == ':' => return Err(()),
+            _ => {}
+        }
+        previous = current;
+    }
+    let grammar = Grammar::default();
+    let list =
+        selectors::SelectorList::parse(&grammar, &mut parser, ParseRelative::No).map_err(|_| ())?;
+    if grammar.refused.get() {
+        return Err(());
+    }
+    Ok(list)
+}
+
+#[must_use]
+fn language_matches(tag: &str, range: &str) -> bool {
+    if tag.is_empty() || range.is_empty() {
+        return tag.is_empty() && range.is_empty();
+    }
+    let mut subtags = tag.split('-');
+    let mut pattern = range.split('-');
+    let (Some(primary), Some(first)) = (subtags.next(), pattern.next()) else {
+        return false;
+    };
+    if first != "*" && !primary.eq_ignore_ascii_case(first) {
+        return false;
+    }
+    for wanted in pattern.filter(|part| *part != "*") {
+        loop {
+            let Some(actual) = subtags.next() else {
+                return false;
+            };
+            if actual.eq_ignore_ascii_case(wanted) {
+                break;
+            }
+            if actual.len() == 1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Direction {
+    Ltr,
+    Rtl,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Declaration {
+    Explicit(Direction),
+    Auto,
+}
+
+impl Declaration {
+    #[must_use]
+    fn declared(node: &Node) -> Option<Self> {
+        if node.namespace() != Some(&html5ever::ns!(html)) {
+            return None;
+        }
+        let value = node.attr("dir")?;
+        if value.eq_ignore_ascii_case("rtl") {
+            Some(Self::Explicit(Direction::Rtl))
+        } else if value.eq_ignore_ascii_case("ltr") {
+            Some(Self::Explicit(Direction::Ltr))
+        } else {
+            value.eq_ignore_ascii_case("auto").then_some(Self::Auto)
+        }
+    }
+}
+
+#[must_use]
+fn first_strong(text: &str) -> Option<Direction> {
+    use unicode_bidi::{BidiClass, bidi_class};
+    text.chars().find_map(|ch| {
+        let class = bidi_class(ch);
+        if matches!(class, BidiClass::R | BidiClass::AL) {
+            Some(Direction::Rtl)
+        } else {
+            (class == BidiClass::L).then_some(Direction::Ltr)
+        }
+    })
+}
+
+#[must_use]
+fn automatic_direction(root: &Node) -> Direction {
+    if root.tag() == Some("input") {
+        let kind = root.attr("type").unwrap_or_default().to_ascii_lowercase();
+        if matches!(
+            kind.as_str(),
+            "date"
+                | "month"
+                | "week"
+                | "time"
+                | "datetime-local"
+                | "number"
+                | "range"
+                | "color"
+                | "checkbox"
+                | "radio"
+                | "file"
+                | "image"
+        ) {
+            return Direction::Ltr;
+        }
+        return root
+            .attr("value")
+            .as_deref()
+            .and_then(first_strong)
+            .unwrap_or(Direction::Ltr);
+    }
+
+    let mut pending: Vec<_> = root.children.borrow().iter().rev().map(Rc::clone).collect();
+    while let Some(node) = pending.pop() {
+        if let NodeKind::Text(text) = &node.kind {
+            if let Some(direction) = first_strong(&text.borrow()) {
+                return direction;
+            }
+        } else if Declaration::declared(&node).is_none()
+            && !(node.namespace() == Some(&html5ever::ns!(html))
+                && matches!(node.tag(), Some("bdi" | "script" | "style" | "textarea")))
+        {
+            pending.extend(node.children.borrow().iter().rev().map(Rc::clone));
+        }
+    }
+    Direction::Ltr
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct El(pub(crate) Rc<Node>);
 
 impl El {
+    #[must_use]
+    fn language(&self) -> String {
+        std::iter::successors(Some(Rc::clone(&self.0)), |node| node.parent_node())
+            .find_map(|node| node.attr("lang"))
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    fn direction(&self) -> Direction {
+        for node in std::iter::successors(Some(Rc::clone(&self.0)), |node| node.parent_node()) {
+            match Declaration::declared(&node) {
+                Some(Declaration::Explicit(direction)) => return direction,
+                Some(Declaration::Auto) => return automatic_direction(&node),
+                None => {}
+            }
+            if node.namespace() == Some(&html5ever::ns!(html)) {
+                if node.tag() == Some("bdi") {
+                    return automatic_direction(&node);
+                }
+                if node.tag() == Some("input")
+                    && node
+                        .attr("type")
+                        .is_some_and(|kind| kind.eq_ignore_ascii_case("tel"))
+                {
+                    return Direction::Ltr;
+                }
+            }
+        }
+        Direction::Ltr
+    }
+
     fn local_name(&self) -> Option<&str> {
         self.0.tag()
     }
@@ -254,23 +510,37 @@ impl Element for El {
     }
 
     fn is_link(&self) -> bool {
-        self.local_name() == Some("a") && self.0.attr("href").is_some()
+        matches!(self.local_name(), Some("a" | "area"))
+            && self.0.namespace() == Some(&html5ever::ns!(html))
+            && self.0.attr("href").is_some()
     }
 
     fn match_non_ts_pseudo_class(
         &self,
-        pseudo: &NoPseudoClass,
+        pseudo: &PseudoClass,
         _context: &mut MatchingContext<'_, Flavour>,
     ) -> bool {
-        match *pseudo {}
+        match pseudo {
+            PseudoClass::Link | PseudoClass::AnyLink => self.is_link(),
+            PseudoClass::Visited => false,
+            PseudoClass::Lang(ranges) => {
+                let tag = self.language();
+                ranges.iter().any(|range| language_matches(&tag, range))
+            }
+
+            PseudoClass::Dir(value) => match self.direction() {
+                Direction::Ltr => value == "ltr",
+                Direction::Rtl => value == "rtl",
+            },
+        }
     }
 
     fn match_pseudo_element(
         &self,
-        pseudo: &NoPseudoElement,
+        _pseudo: &PseudoElement,
         _context: &mut MatchingContext<'_, Flavour>,
     ) -> bool {
-        match *pseudo {}
+        true
     }
 
     fn is_pseudo_element(&self) -> bool {
@@ -308,19 +578,37 @@ impl Element for El {
     }
 }
 
-pub(crate) fn match_specificity(list: &SelectorList, node: &Rc<Node>) -> Option<u32> {
+pub(crate) fn match_specificity(
+    list: &SelectorList,
+    node: &Rc<Node>,
+    subject: Subject,
+) -> Option<u32> {
     let element = El(Rc::clone(node));
     list.slice()
         .iter()
-        .filter(|selector| matches(selector, &element))
+        .filter(|selector| match subject {
+            Subject::Element => !selector.has_pseudo_element(),
+            Subject::Pseudo(wanted) => selector.pseudo_element() == Some(&wanted),
+        })
+        .filter(|selector| matches(selector, &element, subject))
         .map(selectors::parser::Selector::specificity)
         .max()
 }
 
-pub(crate) fn matches(selector: &Selector<Flavour>, element: &El) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Subject {
+    Element,
+    Pseudo(PseudoElement),
+}
+
+pub(crate) fn matches(selector: &Selector<Flavour>, element: &El, subject: Subject) -> bool {
     let mut caches = selectors::context::SelectorCaches::default();
+    let mode = match subject {
+        Subject::Element => selectors::matching::MatchingMode::Normal,
+        Subject::Pseudo(_) => selectors::matching::MatchingMode::ForStatelessPseudoElement,
+    };
     let mut context = MatchingContext::new(
-        selectors::matching::MatchingMode::Normal,
+        mode,
         None,
         &mut caches,
         selectors::context::QuirksMode::NoQuirks,

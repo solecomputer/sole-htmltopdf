@@ -37,11 +37,26 @@ pub(super) const UNIMPLEMENTED_ATTRIBUTES: &[&str] = &[
     "size",
     "face",
     "noshade",
+    "frame",
+    "rules",
+    "bordercolor",
+    "hspace",
+    "vspace",
+    "clear",
+    "text",
+    "link",
+    "vlink",
+    "alink",
+    "topmargin",
+    "bottommargin",
+    "leftmargin",
+    "rightmargin",
+    "marginwidth",
+    "marginheight",
 ];
 
 pub(super) const UNDRAWN_ELEMENTS: &[(&str, &str)] = &[
     ("textarea", "a form control"),
-    ("q", "quotation marks"),
     ("input", "a form control"),
     ("select", "a form control"),
     ("button", "a form control"),
@@ -53,7 +68,6 @@ pub(super) const UNDRAWN_ELEMENTS: &[(&str, &str)] = &[
     ("iframe", "embedded content"),
     ("object", "embedded content"),
     ("embed", "embedded content"),
-    ("big", "larger text"),
     ("fieldset", "a frame around a group"),
 ];
 

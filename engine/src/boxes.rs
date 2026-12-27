@@ -108,8 +108,16 @@ fn build_node(
     unfound: &mut Unfound,
 ) -> Result<BoxNode, crate::contracts::Error> {
     let font_size = node.style.font_size;
+    if hides_as_empty_cell(&node) {
+        node.style.border = crate::contracts::BorderEdges::default();
+        node.style.surface = crate::contracts::Surface::Canvas;
+        node.style.surface_declared = false;
+        node.style.paints = false;
+        node.style.shadows.clear();
+    }
     let flex_container = crate::contracts::BoxFlexContainer {
         direction: node.style.flex_container.direction,
+        wrap: node.style.flex_container.wrap,
         justify: node.style.flex_container.justify,
         align_items: node.style.flex_container.align_items,
         row_gap: node.style.flex_container.row_gap.resolve(font_size)?,
@@ -149,7 +157,9 @@ fn build_node(
         (Some("br"), _, _, _) => crate::contracts::InlineContent::ForcedBreak,
         (_, _, _, Some(graphic)) => crate::contracts::InlineContent::Vector(graphic),
         (_, _, Some(request), None) => crate::contracts::InlineContent::Replaced(Box::new(request)),
-        (_, Some(text), _, None) => crate::contracts::InlineContent::Text(text),
+        (_, Some(text), _, None) => {
+            crate::contracts::InlineContent::Text(node.style.text_transform.apply(&text))
+        }
         (_, None, _, None) => crate::contracts::InlineContent::Empty,
     };
     let authored_face = if let crate::contracts::InlineContent::Text(text) = &content {
@@ -193,7 +203,33 @@ fn build_node(
         })
     };
     let declared_cell_height = cell_declared_height(&node.style, font_size)?;
+
+    let is_picture = matches!(
+        content,
+        crate::contracts::InlineContent::Replaced(_) | crate::contracts::InlineContent::Vector(_)
+    );
+    let (min_height, picture_style) = if is_picture {
+        (
+            0.0,
+            crate::contracts::PictureStyle {
+                fit: node.style.object_fit,
+                position: node.style.object_position,
+                heights: crate::contracts::PictureHeights {
+                    height: node.style.height,
+                    min: node.style.min_height,
+                    max: node.style.max_height,
+                },
+            },
+        )
+    } else {
+        (
+            block_minimum_height(&node.style, font_size)?,
+            crate::contracts::PictureStyle::default(),
+        )
+    };
     let declared_table_height = table_declared_height(&node.style, font_size)?;
+    let caption_side =
+        (node.tag.as_deref() == Some("caption")).then_some(node.style.table.caption_side);
 
     let column_span = if node.style.display == crate::contracts::Display::Cell {
         node.span
@@ -212,6 +248,7 @@ fn build_node(
 
         border,
         line_height: node.style.line_height.resolve(font_size)?,
+        text_indent: node.style.text_indent.resolve(font_size)?.get(),
         column_count: node.style.column_count,
 
         column_width: node
@@ -220,17 +257,23 @@ fn build_node(
             .map(|width| width.resolve(font_size))
             .transpose()?,
         column_gap: column_gap_box(node.style.column_gap, font_size, Spacing::em(1.0))?,
+        column_rule: node.style.column_rule,
+        outline: node.style.outline,
+
+        shadows: node.style.shadows.clone(),
 
         width: node.style.width,
         box_sizing: node.style.box_sizing,
         declared_cell_height,
         column_span,
         declared_table_height,
+        caption_side,
         page_breaks: node.style.page_breaks,
         display: node.style.display,
         flex_container,
         flex_item,
         text_align: node.style.text_align,
+        text_align_last: node.style.text_align_last,
 
         face: crate::metrics::Face::resolve(
             node.style.font_family,
@@ -242,10 +285,16 @@ fn build_node(
         colour: node.style.colour,
         marks: node.style.marks,
         white_space: node.style.white_space,
+        tab_size: node.style.tab_size,
+        word_wrap: crate::contracts::WordWrap::of(node.style.overflow_wrap, node.style.word_break),
         max_width: node.style.max_width,
         min_width: node.style.min_width,
+        min_height,
+        picture_style,
+        border_radius: node.style.border_radius,
         table: node.style.table,
         surface: node.style.surface,
+        surface_declared: node.style.surface_declared,
         paints: node.style.paints,
         marker: None,
         children: build_node_children(
@@ -260,6 +309,26 @@ fn build_node(
     })
 }
 
+fn hides_as_empty_cell(node: &StyledNode) -> bool {
+    node.style.display == crate::contracts::Display::Cell
+        && node.style.table.empty_cells == crate::contracts::EmptyCells::Hide
+        && node.style.table.borders == crate::contracts::BorderModel::Separate
+        && node.children.iter().all(|child| {
+            let collapses = matches!(
+                node.style.white_space,
+                crate::contracts::WhiteSpace::Normal | crate::contracts::WhiteSpace::Nowrap
+            );
+            child.tag.is_none()
+                && child.text.as_deref().is_none_or(|text| {
+                    text.is_empty()
+                        || (collapses
+                            && text
+                                .chars()
+                                .all(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000C}')))
+                })
+        })
+}
+
 fn build_node_children(
     display: crate::contracts::Display,
     children: Vec<StyledNode>,
@@ -271,14 +340,24 @@ fn build_node_children(
 ) -> Result<Vec<BoxNode>, crate::contracts::Error> {
     use crate::contracts::Display;
     if display != Display::Table {
-        return build_children(
+        let orders: Vec<i32> = children
+            .iter()
+            .map(|child| child.style.flex_item.order)
+            .collect();
+        let mut built = build_children(
             children,
             parent,
             inline_borders,
             fonts,
             refused_text,
             unfound,
-        );
+        )?;
+        if matches!(display, Display::Flex | Display::InlineFlex) && orders.len() == built.len() {
+            let mut keyed: Vec<(i32, BoxNode)> = orders.into_iter().zip(built).collect();
+            keyed.sort_by_key(|(order, _)| *order);
+            built = keyed.into_iter().map(|(_, node)| node).collect();
+        }
+        return Ok(built);
     }
     let mut columns: Vec<BoxNode> = Vec::new();
     let mut rest: Vec<StyledNode> = Vec::new();
@@ -519,4 +598,20 @@ fn cell_declared_height(
         return Ok(None);
     };
     Ok(Some(spacing.resolve(font_size)?.get()))
+}
+
+fn block_minimum_height(
+    style: &crate::contracts::ComputedStyle,
+    font_size: crate::contracts::FontSize,
+) -> Result<f32, crate::contracts::Error> {
+    if style.display != crate::contracts::Display::Block {
+        return Ok(0.0);
+    }
+    let points = |width: crate::contracts::Width| match width {
+        crate::contracts::Width::Fixed(spacing) => spacing
+            .resolve(font_size)
+            .map(crate::contracts::Length::get),
+        crate::contracts::Width::Auto | crate::contracts::Width::Percent(_) => Ok(0.0),
+    };
+    Ok(points(style.height)?.max(points(style.min_height)?))
 }

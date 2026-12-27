@@ -215,7 +215,7 @@ fn resolve_page_intent(
     } else {
         if author_requested {
             warnings.push(Warning::AuthorPageIgnored {
-                reason: "the --quirks profile keeps caller page geometry",
+                reason: "the wkhtmltopdf profile keeps caller page geometry",
             });
         }
         baseline
@@ -280,7 +280,7 @@ fn page_class_margins(
             for (edge, name) in EDGES {
                 if furniture.context_declares(class, edge) {
                     not_applied.push(format!(
-                        "{name} margin of {} (--quirks keeps caller page geometry)",
+                        "{name} margin of {} (the wkhtmltopdf profile keeps caller page geometry)",
                         class.label()
                     ));
                 }
@@ -536,7 +536,14 @@ fn evaluated_media(
                 .map(|_dpi| Warning::DeviceResolutionIgnoredInLegacy),
         ),
     };
-    (MediaEnvironment { medium, resolution }, warning)
+    (
+        MediaEnvironment {
+            paper: options.baseline_page_geometry().size,
+            medium,
+            resolution,
+        },
+        warning,
+    )
 }
 
 fn evaluated_medium(

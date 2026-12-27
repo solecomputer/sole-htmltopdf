@@ -3,6 +3,7 @@ use crate::contracts::{
     PageToken, Piece, Rgb, Slot, VerticalPlacement,
 };
 
+use super::contracts::MathTokens;
 use super::contracts::Sampled;
 use super::declarations::{
     EdgeError, drive_declarations, finish_declaration, parse_edges, parse_length_value,
@@ -201,7 +202,8 @@ impl<'i> cssparser::DeclarationParser<'i> for PageCollector<'_> {
         _start: &cssparser::ParserState,
     ) -> Result<(), cssparser::ParseError<'i, ()>> {
         let lowered = name.to_ascii_lowercase();
-        match lowered.as_str() {
+        let start = parser.state();
+        let result = match lowered.as_str() {
             "size" => self.parse_size(parser),
             "margin" => self.parse_margin(parser),
             "margin-top" => self.parse_margin_side(PageEdge::Top, parser),
@@ -213,8 +215,43 @@ impl<'i> cssparser::DeclarationParser<'i> for PageCollector<'_> {
                 drain(parser);
                 Ok(())
             }
+        };
+        if result.is_err() {
+            parser.reset(&start);
+            let raw = super::custom::read_raw(parser);
+            if raw.scan.math == MathTokens::Percentage {
+                self.out
+                    .unsupported
+                    .record(&format!("@page {lowered}: percentage in CSS math"));
+                return Ok(());
+            }
+            if raw.scan.math == MathTokens::Present {
+                parser.reset(&start);
+                if has_relative_math(parser) {
+                    self.out
+                        .unsupported
+                        .record(&format!("@page {lowered}: font-relative math"));
+                    drain(parser);
+                    return Ok(());
+                }
+            }
+        }
+        result
+    }
+}
+
+fn has_relative_math(parser: &mut cssparser::Parser<'_, '_>) -> bool {
+    while let Ok(token) = parser.next() {
+        if let cssparser::Token::Function(name) = token
+            && let Some(kind) = super::calc::function(name)
+            && let Ok(super::contracts::Quantity::Length(length)) =
+                super::calc::parse_block(parser, kind)
+            && length.needs_font()
+        {
+            return true;
         }
     }
+    false
 }
 
 impl PageCollector<'_> {
@@ -251,7 +288,11 @@ impl PageCollector<'_> {
     fn set_length_size(&mut self, form: &LengthForm, important: bool) -> Result<(), ()> {
         let first = &form.first;
         let second = form.second.as_ref().unwrap_or(first);
-        if first.em != 0.0 || second.em != 0.0 || first.points <= 0.0 || second.points <= 0.0 {
+        if !first.is_absolute()
+            || !second.is_absolute()
+            || first.points <= 0.0
+            || second.points <= 0.0
+        {
             self.out
                 .unsupported
                 .record("@page size: unsupported dimensions");
@@ -320,7 +361,7 @@ impl PageCollector<'_> {
         }
         let spacing = parse_length_value(parser)?;
         let important = finish_declaration(parser)?;
-        if spacing.em != 0.0 || spacing.points < 0.0 {
+        if !spacing.is_absolute() || spacing.points < 0.0 {
             self.out
                 .unsupported
                 .record("@page margin: unsupported length");
@@ -338,7 +379,7 @@ impl PageCollector<'_> {
 
 fn absolute_edges(spacing: crate::contracts::SpacingEdges) -> Option<Edges> {
     let length = |value: crate::contracts::Spacing| {
-        (value.em == 0.0 && value.points >= 0.0)
+        (value.is_absolute() && value.points >= 0.0)
             .then(|| Length::try_new(value.points, "an authored page margin").ok())
             .flatten()
     };
@@ -475,7 +516,11 @@ fn declarations_of(body: &str, box_name: &str, translated: &mut Sampled) -> Decl
         };
         let (name, value) = (name.trim(), value.trim());
         match name {
-            "content" => out.content = Some(parse_content(value)),
+            "content" => {
+                out.content = Some(parse_content(value, |inside| {
+                    note(name, &format!("counter({inside}) is not drawn"));
+                }));
+            }
             "font-family" => {
                 out.face = crate::metrics::Face::by_name(value.trim_matches(['"', '\''].as_ref()));
                 if out.face.is_none() {
@@ -483,14 +528,16 @@ fn declarations_of(body: &str, box_name: &str, translated: &mut Sampled) -> Decl
                 }
             }
             "font-size" => {
-                out.size = parse_points(value);
-                if out.size.is_none() {
+                if let Some(size) = parse_points(value) {
+                    out.size = Some(size);
+                } else {
                     note(name, value);
                 }
             }
             "color" => {
-                out.colour = parse_colour(value);
-                if out.colour.is_none() {
+                if let Some(colour) = parse_colour(value) {
+                    out.colour = Some(colour);
+                } else {
                     note(name, value);
                 }
             }
@@ -501,7 +548,7 @@ fn declarations_of(body: &str, box_name: &str, translated: &mut Sampled) -> Decl
     out
 }
 
-fn parse_content(value: &str) -> Slot {
+fn parse_content(value: &str, mut note_undrawn: impl FnMut(&str)) -> Slot {
     let mut pieces = Vec::new();
     let mut rest = value.trim();
     while !rest.is_empty() {
@@ -529,6 +576,15 @@ fn parse_content(value: &str) -> Slot {
             let style_is_drawable = style.is_none_or(|style| style == "decimal");
             match name {
                 _ if !style_is_drawable => {
+                    if matches!(
+                        style.and_then(|word| super::lists::kind(&word.to_ascii_lowercase())),
+                        Some(
+                            crate::contracts::ListStyleType::DecimalLeadingZero
+                                | crate::contracts::ListStyleType::LowerGreek
+                        )
+                    ) {
+                        note_undrawn(inside);
+                    }
                     pieces.push(Piece::Token(PageToken::Unanswerable("counter style")));
                 }
                 "page" => pieces.push(Piece::Token(PageToken::Page)),
@@ -548,23 +604,21 @@ fn parse_content(value: &str) -> Slot {
 fn parse_points(value: &str) -> Option<f32> {
     let trimmed = value.trim();
     let number = trimmed.strip_suffix("pt").unwrap_or(trimmed);
-    let parsed: f32 = number.trim().parse().ok()?;
+
+    let parsed = number.trim().parse::<f32>().ok().or_else(|| {
+        let mut input = cssparser::ParserInput::new(trimmed);
+        let mut parser = cssparser::Parser::new(&mut input);
+        let length = parse_length_value(&mut parser).ok()?;
+        (parser.is_exhausted() && length.is_absolute()).then_some(length.points)
+    })?;
     crate::contracts::FontSize::try_new(parsed)
         .ok()
         .map(crate::contracts::FontSize::get)
 }
 
 fn parse_colour(value: &str) -> Option<Rgb> {
-    let trimmed = value.trim();
-    let hex = trimmed.strip_prefix('#')?;
-
-    let channel = |at: usize| {
-        u8::from_str_radix(hex.get(at..at + 2)?, 16)
-            .ok()
-            .map(|byte| f32::from(byte) / 255.0)
-    };
-    match hex.len() {
-        6 => Rgb::try_new(channel(0)?, channel(2)?, channel(4)?).ok(),
-        _ => None,
+    match super::paint_colour(value)? {
+        super::SpecifiedColour::Explicit(rgb) => Some(rgb),
+        super::SpecifiedColour::CurrentColor => None,
     }
 }

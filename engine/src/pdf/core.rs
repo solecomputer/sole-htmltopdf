@@ -23,6 +23,7 @@ use super::links::{
     MAX_LINK_ANNOTATIONS, clamp_links, restrict_uri_annotations, write_link_annotation,
 };
 use super::reader::ReaderFonts;
+use super::transparency::{NamedState, states_on_page, states_used, write_states};
 
 #[allow(
     clippy::too_many_arguments,
@@ -37,10 +38,18 @@ fn show_text(
     font_size: crate::contracts::FontSize,
     face: crate::metrics::Face,
     paint: Paint,
+    (letter_spacing, word_spacing): (f32, f32),
 ) {
     content.save_state();
     colour::fill(content, paint);
     content.begin_text();
+
+    if letter_spacing != 0.0 {
+        content.set_char_spacing(letter_spacing);
+    }
+    if word_spacing != 0.0 {
+        content.set_word_spacing(word_spacing);
+    }
 
     if let Some(first) = segments.first().filter(|first| first.lane == Lane::Base)
         && segments.len() == 1
@@ -125,6 +134,7 @@ fn write_page_object(
     ids: PageObject,
     font_objects: &FontObjects,
     on_this_page: &[&NamedImage],
+    states: &[&NamedState],
 ) {
     let (width, height) = ids.size;
     let mut page_object = pdf.page(ids.page_id);
@@ -154,6 +164,14 @@ fn write_page_object(
             xobjects.pair(Name(name), *id);
         }
         xobjects.finish();
+    }
+
+    if !states.is_empty() {
+        let mut graphics = resources.ext_g_states();
+        for (_, id, name) in states {
+            graphics.pair(Name(name), *id);
+        }
+        graphics.finish();
     }
     resources.finish();
     page_object.finish();
@@ -233,6 +251,7 @@ fn note_unshown((count, first): &mut (usize, Option<char>), segments: &[Segment<
 fn page_content(
     items: Vec<DisplayItem>,
     on_this_page: &[&NamedImage],
+    states: &[&NamedState],
     font_objects: &FontObjects,
     sheet: (f32, f32),
     output_colours: OutputColours,
@@ -254,6 +273,8 @@ fn page_content(
                 clip,
                 continued,
                 positioned,
+                letter_spacing,
+                word_spacing,
             } => {
                 if let Some(band) = clip {
                     clip_to_band(&mut content, band, sheet);
@@ -284,6 +305,7 @@ fn page_content(
                         font_size,
                         face,
                         paint,
+                        (letter_spacing, word_spacing),
                     );
                 }
                 if continued {
@@ -302,6 +324,27 @@ fn page_content(
             } => {
                 let paint = colour::select(colour, output_colours);
                 fill_rect(&mut content, x, y, width, height, paint);
+            }
+            DisplayItem::RoundedFill { outline, colour } => {
+                let paint = colour::select(colour, output_colours);
+                super::rounded::fill(&mut content, &outline, paint);
+            }
+            DisplayItem::Shadow {
+                hole,
+                layers,
+                colour,
+            } => {
+                let paint = colour::select(colour, output_colours);
+
+                let _ = super::rounded::fill_shadow(&mut content, &hole, &layers, paint, states);
+            }
+            DisplayItem::RoundedRing {
+                outer,
+                inner,
+                colour,
+            } => {
+                let paint = colour::select(colour, output_colours);
+                super::rounded::fill_ring(&mut content, &outer, &inner, paint);
             }
             DisplayItem::Ring {
                 x,
@@ -324,16 +367,42 @@ fn page_content(
                 y,
                 width,
                 height,
-            } => super::vector::fill(&mut content, &graphic, x, y, width, height, output_colours),
+                opacity,
+            } => match super::transparency::open(&mut content, opacity, states) {
+                Some(opened) => {
+                    super::vector::fill(
+                        &mut content,
+                        &graphic,
+                        x,
+                        y,
+                        width,
+                        height,
+                        output_colours,
+                    );
+                    if opened {
+                        content.restore_state();
+                    }
+                }
+                None => undrawable = undrawable.saturating_add(1),
+            },
             DisplayItem::Image {
                 asset,
                 x,
                 y,
                 width,
                 height,
+                opacity,
             } => match on_this_page.iter().find(|(id, ..)| *id == asset) {
                 Some((_, _, name, orientation)) => {
-                    draw_image(&mut content, Name(name), x, y, width, height, *orientation);
+                    match super::transparency::open(&mut content, opacity, states) {
+                        Some(opened) => {
+                            draw_image(&mut content, Name(name), x, y, width, height, *orientation);
+                            if opened {
+                                content.restore_state();
+                            }
+                        }
+                        None => undrawable = undrawable.saturating_add(1),
+                    }
                 }
                 None => undrawable = undrawable.saturating_add(1),
             },
@@ -416,6 +485,8 @@ struct PreparedPacket<'a> {
     image_ids: Vec<NamedImage>,
 
     mask_ids: Vec<(usize, Ref)>,
+
+    states: Vec<NamedState>,
     omitted_links: usize,
     omitted_bookmarks: usize,
     grayscale_notice: Option<Warning>,
@@ -481,11 +552,17 @@ fn prepare_packet<'a>(
         })
         .map(|asset| (*asset, alloc.bump()))
         .collect();
+    let states: Vec<NamedState> = states_used(&packet.list, packet.assets.as_assets())
+        .into_iter()
+        .enumerate()
+        .map(|(position, opacity)| (opacity, alloc.bump(), format!("Gs{position}").into_bytes()))
+        .collect();
     PreparedPacket {
         packet,
         fonts,
         image_ids,
         mask_ids,
+        states,
         omitted_links,
         omitted_bookmarks,
         grayscale_notice,
@@ -536,6 +613,7 @@ fn emit_packet(
         fonts,
         image_ids,
         mask_ids,
+        states,
         omitted_links,
         omitted_bookmarks,
         grayscale_notice,
@@ -558,6 +636,7 @@ fn emit_packet(
             write_image_xobject(pdf, *id, mask, image);
         }
     }
+    write_states(pdf, &states);
     let mut undrawable = 0_usize;
 
     let width = list.page_size.width().get();
@@ -581,6 +660,7 @@ fn emit_packet(
                     .is_some()
             })
             .collect();
+        let states_here = states_on_page(&states, &page.items, assets);
 
         write_page_object(
             pdf,
@@ -594,6 +674,7 @@ fn emit_packet(
             },
             &fonts,
             &on_this_page,
+            &states_here,
         );
 
         for (link, annotation_id) in page.links.iter().zip(annotation_ids) {
@@ -603,6 +684,7 @@ fn emit_packet(
         let ink = page_content(
             page.items,
             &on_this_page,
+            &states_here,
             &fonts,
             (width, height),
             output_colours,

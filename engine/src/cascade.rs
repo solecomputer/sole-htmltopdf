@@ -4,14 +4,24 @@ use crate::contracts::{
 use crate::css::{self, Declared, FlexContainerUpdate, FlexItemUpdate, Property, Sampled};
 use crate::dom::{NON_RENDERED, Node, NodeKind};
 
+mod admit;
 mod anchors;
+mod box_shadow;
 mod cells;
+mod contents;
 mod core;
+mod counters;
+mod custom;
 mod diagnostics;
+mod generated;
 mod hints;
 mod initial;
+mod list_facts;
 mod precedence;
+mod small_caps;
+mod soft_hyphen;
 mod specified;
+mod underline;
 mod walk;
 
 pub(crate) use core::{

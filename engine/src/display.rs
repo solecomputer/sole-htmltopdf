@@ -49,6 +49,7 @@ pub(crate) fn build(
             page.backdrops.len()
                 + page.bands.len()
                 + page.decorations.len()
+                + page.rings.len()
                 + page.images.len()
                 + items.len(),
         );
@@ -63,14 +64,18 @@ pub(crate) fn build(
             });
         }
 
-        for rect in page
-            .backdrops
-            .into_iter()
-            .chain(page.bands)
-            .chain(page.decorations)
-        {
+        let frame = (anchor, layout_left, output, page_height);
+        for fill in page.backdrops {
+            ordered.push(backdrop_item(fill, frame)?);
+        }
+        for rect in page.bands {
             ordered.push(rect_item(rect, anchor, layout_left, output, page_height)?);
         }
+
+        for shadow in page.shadows {
+            ordered.push(shadow_item(shadow, frame)?);
+        }
+        interleave_decorations(page.decorations, page.rings, frame, &mut ordered)?;
 
         for picture in page.images {
             let top = to_physical(anchor_y, picture.y, output);
@@ -88,6 +93,7 @@ pub(crate) fn build(
                     "scaling an image's width",
                 )?,
                 height: Length::try_new(height, "scaling an image's height")?,
+                opacity: picture.opacity,
             });
         }
 
@@ -165,6 +171,7 @@ fn vector_item(
             "scaling a vector's width",
         )?,
         height: Length::try_new(height, "scaling a vector's height")?,
+        opacity: vector.opacity,
     })
 }
 
@@ -187,19 +194,48 @@ fn paint_fragment(
         .and_then(crate::contracts::TextRules::shape)
         .filter(|_| fragment.clip.is_none());
     if let Some((shape, advance)) = drawn {
-        let room = output.get() * advance;
-        items.push(marker_shape(
-            shape,
-            (x, baseline),
-            room,
-            font_size,
-            fragment.colour,
-        )?);
+        if fragment.painted {
+            let room = output.get() * advance;
+            items.push(marker_shape(
+                shape,
+                (x, baseline),
+                room,
+                font_size,
+                fragment.colour,
+            )?);
+        }
         return Ok(());
     }
     let clip = clip_band(&fragment, anchor_y, output, page_height)?;
     let marks = text_marks(&fragment, anchor_y, x, output, page_height)?;
     items.extend(marks.behind);
+
+    if !fragment.painted {
+        return Ok(());
+    }
+
+    if let Some(shadow) = fragment
+        .rules
+        .as_ref()
+        .and_then(crate::contracts::TextRules::shadow)
+    {
+        items.push(DisplayItem::Text {
+            text: fragment.text.clone(),
+            x: Length::try_new(x + output.get() * shadow.dx, "placing a text shadow")?,
+            y: Length::try_new(baseline - output.get() * shadow.dy, "placing a text shadow")?,
+            font_size: FontSize::try_new(font_size)?,
+            face: fragment.face,
+            positioned: fragment
+                .positioned
+                .clone()
+                .map(|run| run.scaled(output.get())),
+            colour: shadow.colour,
+            clip,
+            continued: true,
+            letter_spacing: output.get() * fragment.tracking.letter(),
+            word_spacing: output.get() * fragment.tracking.word(),
+        });
+    }
     items.push(DisplayItem::Text {
         text: fragment.text,
         x: Length::try_new(x, "mapping x to physical space")?,
@@ -212,6 +248,8 @@ fn paint_fragment(
 
         clip,
         continued: fragment.continued,
+        letter_spacing: output.get() * fragment.tracking.letter(),
+        word_spacing: output.get() * fragment.tracking.word(),
     });
 
     items.extend(marks.over);
@@ -375,20 +413,150 @@ fn rect_item(
     output: Scale,
     page_height: f32,
 ) -> Result<DisplayItem, Error> {
+    let [x, y, width, height] = flipped_edges(rect, anchor, layout_left, output, page_height)?;
+    Ok(DisplayItem::Rect {
+        x,
+        y,
+        width,
+        height,
+        colour: rect.colour,
+    })
+}
+
+fn flipped_edges(
+    rect: crate::contracts::PlacedRect,
+    anchor: (Length, Length),
+    layout_left: Length,
+    output: Scale,
+    page_height: f32,
+) -> Result<[Length; 4], Error> {
     let (anchor_x, anchor_y) = anchor;
 
     let top = to_physical(anchor_y, rect.y, output);
     let height = scale_extent(rect.height, output);
     let bottom = page_height - (top + height);
-    Ok(DisplayItem::Rect {
-        x: Length::try_new(
+    Ok([
+        Length::try_new(
             to_physical_across(layout_left, anchor_x, rect.x, output),
             "mapping a rect's x to physical space",
         )?,
-        y: Length::try_new(bottom, "flipping a rect to PDF coordinates")?,
-        width: Length::try_new(scale_extent(rect.width, output), "scaling a rect's width")?,
-        height: Length::try_new(height, "scaling a rect's height")?,
-        colour: rect.colour,
+        Length::try_new(bottom, "flipping a rect to PDF coordinates")?,
+        Length::try_new(scale_extent(rect.width, output), "scaling a rect's width")?,
+        Length::try_new(height, "scaling a rect's height")?,
+    ])
+}
+
+fn interleave_decorations(
+    decorations: Vec<crate::contracts::PlacedRect>,
+    rings: Vec<crate::contracts::PlacedRing>,
+    frame: ((Length, Length), Length, Scale, f32),
+    ordered: &mut Vec<DisplayItem>,
+) -> Result<(), Error> {
+    let (anchor, layout_left, output, page_height) = frame;
+    let mut rings = rings.into_iter().peekable();
+    for (index, rect) in decorations.into_iter().enumerate() {
+        while let Some(ring) = rings.next_if(|ring| ring.after <= index) {
+            ordered.push(ring_item(ring, frame)?);
+        }
+        ordered.push(rect_item(rect, anchor, layout_left, output, page_height)?);
+    }
+    for ring in rings {
+        ordered.push(ring_item(ring, frame)?);
+    }
+    Ok(())
+}
+
+fn shadow_item(
+    shadow: crate::contracts::PlacedShadow,
+    frame: ((Length, Length), Length, Scale, f32),
+) -> Result<DisplayItem, Error> {
+    let shape =
+        |fill: crate::contracts::PlacedFill| -> Result<crate::contracts::RoundedOutline, Error> {
+            if let Some(radii) = fill.radii {
+                return rounded_outline(fill.rect, radii, frame);
+            }
+            let (anchor, layout_left, output, page_height) = frame;
+            let [x, y, width, height] =
+                flipped_edges(fill.rect, anchor, layout_left, output, page_height)?;
+            let none = Length::try_new(0.0, "a square corner")?;
+            Ok(crate::contracts::RoundedOutline {
+                x,
+                y,
+                width,
+                height,
+                radii: [(none, none); 4],
+            })
+        };
+    let layers = shadow
+        .layers
+        .into_iter()
+        .map(|(fill, opacity)| Ok((shape(fill)?, opacity)))
+        .collect::<Result<Vec<_>, Error>>()?;
+    Ok(DisplayItem::Shadow {
+        colour: shadow.hole.rect.colour,
+        hole: shape(shadow.hole)?,
+        layers,
+    })
+}
+
+fn backdrop_item(
+    fill: crate::contracts::PlacedFill,
+    frame: ((Length, Length), Length, Scale, f32),
+) -> Result<DisplayItem, Error> {
+    let (anchor, layout_left, output, page_height) = frame;
+    match fill.radii {
+        None => rect_item(fill.rect, anchor, layout_left, output, page_height),
+        Some(radii) => Ok(DisplayItem::RoundedFill {
+            outline: rounded_outline(fill.rect, radii, frame)?,
+            colour: fill.rect.colour,
+        }),
+    }
+}
+
+fn ring_item(
+    ring: crate::contracts::PlacedRing,
+    frame: ((Length, Length), Length, Scale, f32),
+) -> Result<DisplayItem, Error> {
+    let inset = ring.width.get();
+    let inner_rect = crate::contracts::PlacedRect {
+        x: Length::try_new(ring.rect.x.get() + inset, "a ring's inner x")?,
+        y: Length::try_new(ring.rect.y.get() + inset, "a ring's inner y")?,
+        width: Length::try_new(
+            (ring.rect.width.get() - 2.0 * inset).max(0.0),
+            "a ring's inner width",
+        )?,
+        height: Length::try_new(
+            (ring.rect.height.get() - 2.0 * inset).max(0.0),
+            "a ring's inner height",
+        )?,
+        ..ring.rect
+    };
+    Ok(DisplayItem::RoundedRing {
+        outer: rounded_outline(ring.rect, ring.radii, frame)?,
+        inner: rounded_outline(inner_rect, ring.radii.inset(inset), frame)?,
+        colour: ring.rect.colour,
+    })
+}
+
+fn rounded_outline(
+    rect: crate::contracts::PlacedRect,
+    radii: crate::contracts::UsedRadii,
+    (anchor, layout_left, output, page_height): ((Length, Length), Length, Scale, f32),
+) -> Result<crate::contracts::RoundedOutline, Error> {
+    let [x, y, width, height] = flipped_edges(rect, anchor, layout_left, output, page_height)?;
+    let scaled = |points: f32| Length::try_new(points * output.get(), "a corner radius");
+    let [tl, tr, br, bl] = radii.corners();
+    Ok(crate::contracts::RoundedOutline {
+        x,
+        y,
+        width,
+        height,
+        radii: [
+            (scaled(tl.0)?, scaled(tl.1)?),
+            (scaled(tr.0)?, scaled(tr.1)?),
+            (scaled(br.0)?, scaled(br.1)?),
+            (scaled(bl.0)?, scaled(bl.1)?),
+        ],
     })
 }
 
@@ -483,6 +651,7 @@ fn flip_furniture(
                 face,
                 positioned,
                 colour,
+                tracking,
             } => ordered.push(DisplayItem::Text {
                 text,
                 x,
@@ -498,6 +667,8 @@ fn flip_furniture(
 
                 clip: None,
                 continued: false,
+                letter_spacing: tracking.letter(),
+                word_spacing: tracking.word(),
             }),
             crate::contracts::PlacedFurniture::Rule {
                 x,

@@ -1,7 +1,5 @@
 use super::contracts::{BoxStyle, InlinePiece, Run};
 
-const TAB_SIZE: usize = 8;
-
 pub(crate) fn push_text(style: &BoxStyle, text: String, out: &mut Vec<InlinePiece>) {
     if !style.white_space.keeps_newlines() {
         out.push(InlinePiece::Run(Run::of(style, text)));
@@ -15,7 +13,7 @@ pub(crate) fn push_text(style: &BoxStyle, text: String, out: &mut Vec<InlinePiec
             continue;
         }
         let line = if style.white_space.keeps_spaces() {
-            expand_tabs(line, column(out))
+            expand_tabs(line, column(out), style.tab_size.columns())
         } else {
             line.to_owned()
         };
@@ -39,12 +37,16 @@ fn column(pieces: &[InlinePiece]) -> usize {
 }
 
 #[must_use]
-fn expand_tabs(line: &str, start: usize) -> String {
+fn expand_tabs(line: &str, start: usize, tab_size: usize) -> String {
     let mut column = start;
     let mut expanded = String::with_capacity(line.len());
     for character in line.chars() {
         if character == '\t' {
-            let spaces = TAB_SIZE - column % TAB_SIZE;
+            let spaces = if tab_size == 0 {
+                0
+            } else {
+                tab_size - column % tab_size
+            };
             expanded.extend(std::iter::repeat_n(' ', spaces));
             column += spaces;
         } else {

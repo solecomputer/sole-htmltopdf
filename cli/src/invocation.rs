@@ -138,7 +138,7 @@ fn finish(
         notices.push(notice);
     }
 
-    let device_dpi = if settings.quirks {
+    let device_dpi = if settings.emulation {
         None
     } else {
         settings.raw_dpi.as_deref().map(parse_dpi).transpose()?
@@ -310,7 +310,7 @@ struct Settings {
     raw_user_stylesheet: Option<OsString>,
     asset_root: Option<PathBuf>,
 
-    quirks: bool,
+    emulation: bool,
 
     smart_shrinking: Option<sole_htmltopdf::SmartShrinking>,
     page_size: Option<String>,
@@ -372,7 +372,7 @@ fn resolve_mode(
     deferred: Vec<(&'static str, &'static str, &'static str)>,
     notices: &mut Vec<Notice>,
 ) -> sole_htmltopdf::RenderMode {
-    let mode = if settings.quirks {
+    let mode = if settings.emulation {
         let mut bundle = sole_htmltopdf::Bundle::wkhtmltopdf_0_12_6();
         if let Some(choice) = settings.smart_shrinking {
             bundle = bundle.with_smart_shrinking(choice);
@@ -386,13 +386,17 @@ fn resolve_mode(
         sole_htmltopdf::RenderMode::Modern
     };
     for (flag, modern, emulation) in deferred {
-        if settings.quirks && flag == "--dpi" {
+        if settings.emulation && flag == "--dpi" {
             notices.push(Notice::Unsupported { flag });
             continue;
         }
         notices.push(Notice::Translated {
             flag,
-            difference: if settings.quirks { emulation } else { modern },
+            difference: if settings.emulation {
+                emulation
+            } else {
+                modern
+            },
         });
     }
     mode
@@ -447,7 +451,7 @@ fn apply(long: &'static str, values: &[OsString], settings: &mut Settings) -> Re
             .unwrap_or_default()
     };
     match long {
-        "--quirks" => settings.quirks = true,
+        "--emulation" => settings.emulation = true,
         "--dpi" => {
             settings.raw_dpi = values.first().cloned();
         }

@@ -1,4 +1,4 @@
-use crate::contracts::{FontSize, Length, Width};
+use crate::contracts::{FontSize, Length, PictureHeights, Width};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Intrinsic {
@@ -29,6 +29,8 @@ pub(crate) struct SizeRequest {
     width: Width,
     max_width: Width,
 
+    heights: PictureHeights,
+
     font_size: FontSize,
 }
 
@@ -38,8 +40,15 @@ impl SizeRequest {
         Self {
             width,
             max_width,
+            heights: PictureHeights::NONE,
             font_size,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_heights(mut self, heights: PictureHeights) -> Self {
+        self.heights = heights;
+        self
     }
 
     #[must_use]
@@ -47,6 +56,20 @@ impl SizeRequest {
         let width = self.fixed(self.width).unwrap_or(natural);
         self.fixed(self.max_width)
             .map_or(width, |cap| width.min(cap))
+    }
+
+    #[must_use]
+    pub(crate) fn asks_for_height(self) -> bool {
+        self.heights != PictureHeights::NONE
+    }
+
+    #[must_use]
+    pub(crate) fn roomy_width(self, intrinsic: Intrinsic) -> f32 {
+        if self.asks_for_height() {
+            fit(intrinsic, self, 0.0, 0.0).width()
+        } else {
+            self.preferred_width(intrinsic.width)
+        }
     }
 
     #[must_use]
@@ -111,15 +134,61 @@ pub(crate) fn fit(
     available: f32,
     tallest: f32,
 ) -> Fitted {
-    let requested = intrinsic.width / intrinsic.acquired_scale.max(f32::EPSILON);
-    let styled = request.share(request.width, available);
-    let cap = request
-        .share(request.max_width, available)
-        .filter(|cap| *cap < styled.unwrap_or(requested));
+    let spared = intrinsic.acquired_scale.max(f32::EPSILON);
+    let (requested_width, requested_height) = (intrinsic.width / spared, intrinsic.height / spared);
+    let ratio = intrinsic.ratio();
 
-    let (width, height, before) = match cap.or(styled) {
-        Some(width) => (width, width * intrinsic.ratio(), 1.0),
-        None => (intrinsic.width, intrinsic.height, intrinsic.acquired_scale),
+    let styled_box = match (
+        request.share(request.width, available),
+        request.fixed(request.heights.height),
+    ) {
+        (Some(width), Some(height)) => Some((width, height)),
+        (Some(width), None) => Some((width, width * ratio)),
+        (None, Some(height)) => Some((height / ratio.max(f32::EPSILON), height)),
+        (None, None) => None,
+    };
+    let (mut width, mut height) = styled_box.unwrap_or((requested_width, requested_height));
+    let mut restyled = styled_box.is_some();
+
+    let cap_width = request.share(request.max_width, available);
+    let cap_height = request.fixed(request.heights.max);
+    let mut tightest = 1.0_f32;
+
+    let mut width_bound: Option<f32> = None;
+    if let Some(cap) = cap_width.filter(|cap| *cap < width) {
+        tightest = cap / width.max(f32::EPSILON);
+        width_bound = Some(cap);
+    }
+    let by_height = cap_height
+        .filter(|cap| *cap < height)
+        .map(|cap| cap / height.max(f32::EPSILON));
+    if let Some(factor) = by_height.filter(|factor| *factor < tightest) {
+        tightest = factor;
+        width_bound = None;
+    }
+    if tightest < 1.0 {
+        restyled = true;
+
+        height = match (width_bound, request.fixed(request.heights.height)) {
+            (Some(cap), None) => cap * ratio,
+            (Some(_) | None, _) => height * tightest,
+        };
+        width = width_bound.unwrap_or(width * tightest);
+    }
+    if let Some(floor) = request
+        .fixed(request.heights.min)
+        .filter(|floor| *floor > height)
+    {
+        let grown = floor / height.max(f32::EPSILON);
+        width *= grown;
+        height = floor;
+        restyled = true;
+    }
+
+    let (width, height, before) = if restyled {
+        (width, height, 1.0)
+    } else {
+        (intrinsic.width, intrinsic.height, intrinsic.acquired_scale)
     };
     let mut fitted = 1.0_f32;
     if available > 0.0 {

@@ -28,13 +28,26 @@ pub(super) fn align(
         (VerticalAlign::Bottom, true) => (CellAlign::Bottom, None),
 
         (VerticalAlign::Baseline, true) => (CellAlign::Baseline, None),
-        (VerticalAlign::Sub | VerticalAlign::Super, true) => (
-            inherited,
-            Some("vertical-align: sub or super on a table cell"),
-        ),
+        (
+            VerticalAlign::Sub
+            | VerticalAlign::Super
+            | VerticalAlign::Raise(_)
+            | VerticalAlign::RaisePercent(_),
+            true,
+        ) => (inherited, Some("vertical-align: a shift on a table cell")),
         (VerticalAlign::Top, false) => {
             (inherited, Some("vertical-align: top outside a table cell"))
         }
+
+        (
+            VerticalAlign::Middle | VerticalAlign::Raise(_) | VerticalAlign::RaisePercent(_),
+            false,
+        ) if matches!(display, Display::InlineBlock | Display::InlineFlex) => (
+            inherited,
+            Some("vertical-align on an inline-block or inline flex box"),
+        ),
+
+        (VerticalAlign::Middle, false) if display == Display::Inline => (inherited, None),
         (VerticalAlign::Middle, false) => (
             inherited,
             Some("vertical-align: middle outside a table cell"),
@@ -43,8 +56,13 @@ pub(super) fn align(
             inherited,
             Some("vertical-align: bottom outside a table cell"),
         ),
-        (VerticalAlign::Baseline | VerticalAlign::Sub | VerticalAlign::Super, false) => {
-            (inherited, None)
-        }
+        (
+            VerticalAlign::Baseline
+            | VerticalAlign::Sub
+            | VerticalAlign::Super
+            | VerticalAlign::Raise(_)
+            | VerticalAlign::RaisePercent(_),
+            false,
+        ) => (inherited, None),
     }
 }

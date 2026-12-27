@@ -150,25 +150,27 @@ pub(crate) fn cascade_with_borrowed_sheets(
                 (linked_texts.next().flatten(), media)
             }
         };
-        if let Some(list) = media.as_deref()
-            && crate::css::media_admits(
-                list,
-                medium,
-                &mut diagnostics.media_unsupported,
-                &mut diagnostics.media_malformed,
-            ) != crate::css::MediaAdmits::Yes
-        {
+        let admission = media
+            .as_deref()
+            .map_or(crate::css::MediaAdmits::Yes, |list| {
+                crate::css::media_admits(
+                    list,
+                    medium,
+                    &mut diagnostics.media_unsupported,
+                    &mut diagnostics.media_malformed,
+                )
+            });
+        if admission == crate::css::MediaAdmits::No {
             continue;
         }
         let Some(source) = source else {
             continue;
         };
 
-        let sheet = css::parse_sheet(
-            &source.text,
-            &css::StylesheetContext::new(css::Origin::Author, medium, box_widths)
-                .with_base(source.base.clone()),
-        );
+        let context = css::StylesheetContext::new(css::Origin::Author, medium, box_widths)
+            .with_base(source.base.clone())
+            .with_sheet_qualification(admission == crate::css::MediaAdmits::BySheet);
+        let sheet = css::parse_sheet(&source.text, &context);
         append_font_faces(&mut font_faces, &sheet, &source);
         merge_diagnostics(&mut diagnostics, &sheet);
 
@@ -240,6 +242,7 @@ pub(crate) fn cascade_with_borrowed_sheets(
         link: None,
         anchor: None,
         span: crate::contracts::ColumnSpan::ONE,
+        contents: false,
     });
     let warnings = diagnostics.into_warnings();
     Ok(crate::contracts::CascadedBody {
@@ -396,7 +399,9 @@ fn append_user_sheet(
     }
 }
 
-fn initial_style(seed: Option<&crate::contracts::RootSeed>) -> Result<ComputedStyle, Error> {
+pub(super) fn initial_style(
+    seed: Option<&crate::contracts::RootSeed>,
+) -> Result<ComputedStyle, Error> {
     Ok(ComputedStyle {
         font_size: match seed.and_then(|seed| seed.font_size) {
             Some(size) => size,
@@ -406,6 +411,12 @@ fn initial_style(seed: Option<&crate::contracts::RootSeed>) -> Result<ComputedSt
         auto_margins: crate::contracts::AutoMargins::default(),
         padding: SpacingEdges::default(),
         line_height: crate::contracts::Spacing::em(css::NORMAL_LINE_HEIGHT),
+        text_indent: crate::contracts::Spacing::ZERO,
+        letter_spacing: crate::contracts::Spacing::ZERO,
+        word_spacing: crate::contracts::Spacing::ZERO,
+        column_rule: None,
+        rule_parts: None,
+        outline: None,
         column_count: None,
         column_width: None,
         column_gap: crate::contracts::ColumnGap::normal(),
@@ -417,13 +428,36 @@ fn initial_style(seed: Option<&crate::contracts::RootSeed>) -> Result<ComputedSt
         list: crate::contracts::ListStyle::default(),
         marks: crate::contracts::TextMarks::default(),
         white_space: crate::contracts::WhiteSpace::Normal,
+        tab_size: crate::contracts::TabSize::INITIAL,
+        underline_offset: None,
+        custom: None,
+        overflow_wrap: crate::contracts::OverflowWrap::Normal,
+        word_break: crate::contracts::WordBreak::Normal,
+        text_transform: crate::contracts::TextTransform::None,
+        visibility: crate::contracts::Visibility::Visible,
+        opacity: crate::contracts::Opacity::ONE,
+        fade: crate::contracts::Fade::IDENTITY,
+        drawn_surface: crate::contracts::Surface::Canvas,
         max_width: crate::contracts::Width::Auto,
         min_width: crate::contracts::Width::Auto,
+        min_height: crate::contracts::Width::Auto,
+        aspect_ratio: None,
+        text_shadow: None,
+        caps: crate::contracts::FontCaps::Normal,
+        quotes: crate::contracts::Quotes::Auto,
+        counters: crate::contracts::CounterOps::default(),
+        box_shadows: Vec::new(),
+        shadows: Vec::new(),
+        max_height: crate::contracts::Width::Auto,
+        object_fit: crate::contracts::ObjectFit::Fill,
+        object_position: crate::contracts::ObjectPosition::default(),
+        border_radius: crate::contracts::RadiusSpec::SQUARE,
         table: crate::contracts::TableStyle::default(),
         display: crate::contracts::Display::Block,
         flex_container: crate::contracts::FlexContainerStyle::default(),
         flex_item: crate::contracts::FlexItemStyle::default(),
         text_align: crate::contracts::TextAlign::Left,
+        text_align_last: None,
         font_family: seed
             .and_then(|seed| seed.font_family)
             .unwrap_or(crate::contracts::FontFamily::Times),
@@ -434,6 +468,8 @@ fn initial_style(seed: Option<&crate::contracts::RootSeed>) -> Result<ComputedSt
             .and_then(|seed| seed.colour)
             .unwrap_or(crate::contracts::Rgb::BLACK),
         surface: crate::contracts::Surface::Canvas,
+        surface_declared: false,
         paints: false,
+        backdrop_lost: false,
     })
 }

@@ -7,6 +7,8 @@ mod images;
 mod links;
 mod reader;
 mod ring;
+mod rounded;
+mod transparency;
 mod vector;
 mod wave;
 

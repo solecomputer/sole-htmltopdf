@@ -3,6 +3,9 @@ use crate::contracts::{
     PlacedFragment, PlacedRect, Warning,
 };
 mod fills;
+mod outline;
+mod shadows;
+mod spanning;
 use self::fills::attach_fills;
 
 pub(crate) const MAX_PAGES: usize = 100_000;
@@ -128,16 +131,24 @@ fn attach_decorations(
     page_anchor: &[f32],
     pieces: &crate::contracts::PieceMap,
     frames: ClassFrames,
+    radius_declared: usize,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), Error> {
-    attach_fills(decorations, pages, page_anchor, frames)?;
+    let mut rounded = std::collections::BTreeSet::new();
+    attach_fills(decorations, pages, page_anchor, frames, &mut rounded)?;
 
     let mut fragmented = 0_usize;
 
     let mut leaves_page = 0_usize;
     for paint in decorations {
-        let crate::layout::BoxPaint::Border(decoration) = paint else {
-            continue;
+        let decoration = match paint {
+            crate::layout::BoxPaint::Border(decoration) => decoration,
+
+            crate::layout::BoxPaint::Fill(_)
+            | crate::layout::BoxPaint::Outline(_)
+            | crate::layout::BoxPaint::OutlineLost
+            | crate::layout::BoxPaint::Shadow(_)
+            | crate::layout::BoxPaint::ShadowLost(_) => continue,
         };
         let mut home: Option<usize> = None;
         let mut spans = false;
@@ -166,41 +177,31 @@ fn attach_decorations(
                 if let (Some(target), Some(anchor)) =
                     (pages.get_mut(page), page_anchor.get(page).copied())
                 {
-                    let top = frames.of_index(page).margin().top.get();
-                    push_sides(&mut target.decorations, decoration, anchor, top)?;
+                    let frame = frames.of_index(page);
+                    let top = frame.margin().top.get();
+                    let floor = anchor + frame.usable_height().get();
+                    let next = page_anchor.get(page + 1).copied();
+                    let after = target.decorations.len();
+                    match fills::place_ring(
+                        &mut target.rings,
+                        decoration,
+                        (anchor, next, floor),
+                        top,
+                        after,
+                    )? {
+                        Some(id) => {
+                            rounded.insert(id);
+                        }
+                        None => push_sides(&mut target.decorations, decoration, anchor, top)?,
+                    }
                 }
             }
 
             (false, Some(_)) => leaves_page = leaves_page.saturating_add(1),
 
             (true, Some(_)) => {
-                let mut reached: Vec<usize> = Vec::new();
-                for member in decoration.members() {
-                    for piece in pieces.pieces(*member) {
-                        if !reached.contains(&piece.page()) {
-                            reached.push(piece.page());
-                        }
-                    }
-                }
-                let (Some(first), Some(last)) =
-                    (reached.iter().min().copied(), reached.iter().max().copied())
-                else {
+                if !spanning::draw_spanning(decoration, pieces, pages, page_anchor, frames)? {
                     fragmented = fragmented.saturating_add(1);
-                    continue;
-                };
-                for page in first..=last {
-                    if let (Some(target), Some(anchor)) =
-                        (pages.get_mut(page), page_anchor.get(page).copied())
-                    {
-                        let frame = frames.of_index(page);
-                        push_fragment_sides(
-                            &mut target.decorations,
-                            decoration,
-                            anchor,
-                            frame.margin().top.get(),
-                            frame.usable_height().get(),
-                        )?;
-                    }
                 }
             }
             _ => fragmented = fragmented.saturating_add(1),
@@ -212,7 +213,20 @@ fn attach_decorations(
     if leaves_page > 0 {
         warnings.push(Warning::BorderLeavesItsPage { count: leaves_page });
     }
-    Ok(())
+    warnings.extend(fills::square_warning(radius_declared, rounded.len()));
+    attach_beside_borders(decorations, pages, page_anchor, pieces, frames, warnings)
+}
+
+fn attach_beside_borders(
+    decorations: &[crate::layout::BoxPaint],
+    pages: &mut [Page],
+    page_anchor: &[f32],
+    pieces: &crate::contracts::PieceMap,
+    frames: ClassFrames,
+    warnings: &mut Vec<Warning>,
+) -> Result<(), Error> {
+    outline::attach_outlines(decorations, pages, page_anchor, pieces, frames, warnings)?;
+    shadows::attach_shadows(decorations, pages, page_anchor, frames, warnings)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,36 +359,14 @@ fn push_sides(
     page_top: f32,
     top: f32,
 ) -> Result<(), Error> {
-    let local = |value: f32| Length::try_new(value - page_top + top, "placing a decoration");
-    let border = decoration.border();
-    let (left, width) = (decoration.left().get(), decoration.width().get());
-    let (box_top, height) = (decoration.top().get(), decoration.height().get());
-
-    let mut side = |x: f32, y: f32, w: f32, h: f32, colour| -> Result<(), Error> {
-        if w <= 0.0 || h <= 0.0 {
-            return Ok(());
-        }
+    for side in crate::layout::sides_of(decoration) {
         out.push(PlacedRect {
-            x: Length::try_new(x, "a decoration's x")?,
-            y: local(y)?,
-            width: Length::try_new(w, "a decoration's width")?,
-            height: Length::try_new(h, "a decoration's height")?,
-            colour,
+            x: Length::try_new(side.x, "a decoration's x")?,
+            y: Length::try_new(side.y - page_top + top, "placing a decoration")?,
+            width: Length::try_new(side.width, "a decoration's width")?,
+            height: Length::try_new(side.height, "a decoration's height")?,
+            colour: side.colour,
         });
-        Ok(())
-    };
-
-    if let BorderSide::Solid { width: w, colour } = border.top {
-        side(left, box_top, width, w.get(), colour)?;
-    }
-    if let BorderSide::Solid { width: w, colour } = border.bottom {
-        side(left, box_top + height - w.get(), width, w.get(), colour)?;
-    }
-    if let BorderSide::Solid { width: w, colour } = border.left {
-        side(left, box_top, w.get(), height, colour)?;
-    }
-    if let BorderSide::Solid { width: w, colour } = border.right {
-        side(left + width - w.get(), box_top, w.get(), height, colour)?;
     }
     Ok(())
 }
@@ -503,6 +495,8 @@ fn finish_page(placed: PlacedPage) -> Page {
         links: placed.links,
         anchors: placed.anchors,
         backdrops: Vec::new(),
+        rings: Vec::new(),
+        shadows: Vec::new(),
         bands: placed.bands,
         decorations: Vec::new(),
     }
@@ -615,6 +609,7 @@ fn paginate_bounded(
         &page_anchor,
         &piece_map,
         frames,
+        tree.radius_declared,
         warnings,
     )?;
 
@@ -850,6 +845,7 @@ impl PlacedUnit {
                 y: local(image.y.get())?,
                 width: image.width,
                 height: image.height,
+                opacity: image.opacity,
             });
         }
         let mut fragments = Vec::new();
@@ -864,6 +860,8 @@ impl PlacedUnit {
                 positioned: fragment.positioned,
                 colour: fragment.colour,
                 rules: fragment.rules,
+                painted: fragment.painted,
+                tracking: fragment.tracking,
 
                 clip: None,
                 continued: false,
@@ -957,6 +955,7 @@ fn place_vectors(
             y: local(vector.y.get())?,
             width: vector.width,
             height: vector.height,
+            opacity: vector.opacity,
         });
     }
     Ok(placed)

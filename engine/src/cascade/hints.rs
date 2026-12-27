@@ -27,6 +27,7 @@ pub(super) fn for_element(
     }
     let mut hints: Vec<Declared> = [
         "color",
+        "text",
         "size",
         "face",
         "bgcolor",
@@ -42,6 +43,9 @@ pub(super) fn for_element(
     .filter_map(|name| declared_for(node, name, widths))
     .collect();
     hints.extend(cell_padding(node, widths));
+    hints.extend(table_border(node, widths));
+    hints.extend(body_margins(node, widths));
+    hints.extend(link_colour(node, widths));
     hints.extend(hr_size(node, widths));
     hints
 }
@@ -59,6 +63,19 @@ pub(super) fn honours(node: &Node, name: &str, widths: BoxWidthRules) -> bool {
             .is_some_and(|(count, _)| count == 0);
     }
 
+    if let (Some("body"), Some(raw)) = (node.tag(), node.attr(name)) {
+        match name {
+            "link" | "vlink" | "alink" => return legacy_colour(&raw).is_some(),
+            "topmargin" | "bottommargin" | "leftmargin" | "rightmargin" | "marginheight"
+            | "marginwidth" => return whole_pixels(&raw).is_some(),
+            _ => {}
+        }
+    }
+
+    if name == "border" {
+        return node.tag() == Some("table")
+            && node.attr(name).and_then(|raw| whole_pixels(&raw)).is_some();
+    }
     if name == "cellpadding" {
         return node.tag() == Some("table")
             && node.attr(name).and_then(|raw| whole_pixels(&raw)).is_some();
@@ -77,7 +94,7 @@ pub(super) fn honours(node: &Node, name: &str, widths: BoxWidthRules) -> bool {
 fn declared_for(node: &Node, name: &str, widths: BoxWidthRules) -> Option<Declared> {
     let value = node.attr(name)?;
     match (node.tag()?, name) {
-        ("font" | "hr", "color") => colour("color", &value, widths),
+        ("body" | "font" | "hr", "text" | "color") => colour("color", &value, widths),
         ("font", "size") => font_size(&value, widths),
         ("font", "face") => face(&value, widths),
         ("body" | "table" | "tr" | "td" | "th", "bgcolor") => {
@@ -97,12 +114,94 @@ fn declared_for(node: &Node, name: &str, widths: BoxWidthRules) -> Option<Declar
             let pixels = whole_pixels(&value)?;
             parse_one(&format!("border-spacing: {pixels}px"), widths)
         }
-        ("tr" | "td" | "th", "align") => text_align(&value, widths),
+        (
+            "tr" | "td" | "th" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "caption",
+            "align",
+        ) => text_align(&value, widths),
+
+        ("hr", "align") => match keyword_of(&value, &["left", "center", "right"])? {
+            "left" => parse_one("margin: 0.5em 0", widths),
+            "center" => parse_one("margin: 0.5em auto", widths),
+            _ => parse_one("margin: 0.5em 0 0.5em auto", widths),
+        },
+        ("table", "align") => match keyword_of(&value, &["center", "right"])? {
+            "center" => parse_one("margin: 0 auto", widths),
+            _ => parse_one("margin: 0 0 0 auto", widths),
+        },
         ("tr" | "td" | "th", "valign") => vertical_align(&value, widths),
 
         ("td" | "th", "nowrap") => parse_one("white-space: nowrap", widths),
         _ => None,
     }
+}
+
+fn body_margins(node: &Node, widths: BoxWidthRules) -> Vec<Declared> {
+    if node.tag() != Some("body") {
+        return Vec::new();
+    }
+    [
+        ("marginheight", "margin-top"),
+        ("marginheight", "margin-bottom"),
+        ("marginwidth", "margin-left"),
+        ("marginwidth", "margin-right"),
+        ("topmargin", "margin-top"),
+        ("bottommargin", "margin-bottom"),
+        ("leftmargin", "margin-left"),
+        ("rightmargin", "margin-right"),
+    ]
+    .into_iter()
+    .filter_map(|(name, property)| {
+        let pixels = whole_pixels(&node.attr(name)?)?;
+        parse_one(&format!("{property}: {pixels}px"), widths)
+    })
+    .collect()
+}
+
+fn link_colour(node: &Node, widths: BoxWidthRules) -> Option<Declared> {
+    if node.tag() != Some("a") || node.attr("href").is_none() {
+        return None;
+    }
+    let mut ancestor = node.parent_node();
+    while let Some(current) = ancestor {
+        if current.tag() == Some("body") {
+            return colour("color", &current.attr("link")?, widths);
+        }
+        ancestor = current.parent_node();
+    }
+    None
+}
+
+fn table_frame(table: &Node) -> Option<u32> {
+    whole_pixels(&table.attr("border")?).filter(|pixels| *pixels > 0)
+}
+
+fn table_border(node: &Node, widths: BoxWidthRules) -> Vec<Declared> {
+    let frame = match node.tag() {
+        Some("table") => table_frame(node),
+        Some("td" | "th") => {
+            let mut ancestor = node.parent_node();
+            let mut found = None;
+            while let Some(current) = ancestor {
+                if current.tag() == Some("table") {
+                    found = table_frame(&current).map(|_| 1);
+                    break;
+                }
+                ancestor = current.parent_node();
+            }
+            found
+        }
+        _ => None,
+    };
+    frame
+        .and_then(|pixels| parse_one(&format!("border: {pixels}px solid #808080"), widths))
+        .into_iter()
+        .collect()
+}
+
+#[must_use]
+pub(super) fn drawn_differently(node: &Node, name: &str) -> Option<&'static str> {
+    (name == "border" && node.tag() == Some("table") && table_frame(node).is_some())
+        .then_some("table border attribute: the frames are drawn solid and grey, where HTML draws them outset and inset")
 }
 
 fn cell_padding(node: &Node, widths: BoxWidthRules) -> Option<Declared> {

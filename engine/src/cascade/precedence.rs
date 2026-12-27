@@ -26,6 +26,7 @@ pub(super) fn ordered_declarations<'a>(
     rules: &'a [css::Rule],
     inline: Option<&'a css::Parsed>,
     hints: &'a [Declared],
+    subject: crate::selector::Subject,
 ) -> Vec<&'a Declared> {
     let mut candidates: Vec<(Tier, u32, usize, &Declared)> = Vec::new();
 
@@ -33,7 +34,8 @@ pub(super) fn ordered_declarations<'a>(
         candidates.push((tier(css::Origin::Author, false), 0, 0, declared));
     }
     for (position, rule) in rules.iter().enumerate() {
-        let Some(specificity) = crate::selector::match_specificity(&rule.selectors, node) else {
+        let Some(specificity) = crate::selector::match_specificity(&rule.selectors, node, subject)
+        else {
             continue;
         };
         for declared in &rule.declarations {

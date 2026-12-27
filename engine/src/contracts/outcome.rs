@@ -174,6 +174,28 @@ pub enum Warning {
     BorderLeavesItsPage { count: usize },
 
     #[error(
+        "{count} outline(s) were not drawn: the ring is too small, the box \
+         holds no content to place it on, content pulled out of it by a negative \
+         margin or a table cell split across pages leaves it, or it sits in a multi-column container"
+    )]
+    OutlineNotDrawn { count: usize },
+
+    #[error(
+        "{count} box shadow(s) were not drawn: the box holds no content to cast it from, \
+         it sits in a multi-column container or leaves its container, or the document \
+         holds more shadow layers than are drawn"
+    )]
+    BoxShadowNotDrawn { count: usize },
+
+    #[error(
+        "{count} box(es) asked for rounded corners and are drawn square: \
+         rounding applies to a block box that sits whole on one page, in \
+         ordinary flow, with no border or one border all round, and enough \
+         padding to clear its corners"
+    )]
+    BorderRadiusNotDrawn { count: usize },
+
+    #[error(
         "{count} border(s) or background(s) enclose content that does not sit \
          inside them — usually a negative margin pulling content out of its \
          own box — and were not drawn"

@@ -25,6 +25,10 @@ pub struct FlowFragment {
     pub colour: Rgb,
 
     pub(crate) rules: Option<crate::contracts::TextRules>,
+
+    pub(crate) painted: bool,
+
+    pub(crate) tracking: crate::contracts::Tracking,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,6 +39,8 @@ pub struct FlowImage {
     pub y: Length,
     pub width: Length,
     pub height: Length,
+
+    pub opacity: crate::contracts::Opacity,
 }
 
 #[derive(Debug, Clone, PartialEq)]

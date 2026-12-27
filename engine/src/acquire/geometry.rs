@@ -1,4 +1,5 @@
 use super::contracts::{ImageAcquisition, Skipped, UsedImageSize};
+use crate::contracts::POINTS_PER_PIXEL;
 
 #[allow(
     missing_debug_implementations,
@@ -14,8 +15,6 @@ pub(crate) struct World<'a> {
 
     pub(crate) usable: f32,
 }
-
-pub(crate) const POINTS_PER_PIXEL: f32 = 0.75;
 
 pub(crate) fn resolve_tree(
     node: &mut crate::contracts::BoxNode,
@@ -95,6 +94,7 @@ fn settle(
                     let used = used_size(request, pixels_wide, pixels_high, world);
                     Ok(crate::contracts::PlacedImage {
                         asset: id.index(),
+                        natural: (pixels_from(pixels_wide), pixels_from(pixels_high)),
                         width: used.width,
                         height: used.height,
                         acquired_scale: used.scale,

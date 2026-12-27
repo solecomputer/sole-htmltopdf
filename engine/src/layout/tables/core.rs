@@ -1,5 +1,6 @@
 use super::contracts::{Row, RowFrame};
 use super::declared_height::{declared_content_bottom, row_minimums_for};
+use super::fixed;
 use super::gather::{
     column_intrinsics, gather_table, pend_marks, place_strays, shade_columns, solve_columns,
     split_columns, used_table_width,
@@ -84,10 +85,15 @@ fn record_table_border(
     border: crate::contracts::BorderEdges,
     surface: crate::contracts::Surface,
     paints: bool,
+    outline: Option<crate::contracts::BoxOutline>,
+    shadows: &[crate::contracts::UsedShadow],
     sink: &mut Sink<'_>,
     extent: Extent,
 ) -> Result<(), Error> {
-    record_border(border, surface, paints, sink, OwnBorder::Emit, extent)
+    let first_own = sink.decorations.len();
+    record_border(border, surface, paints, sink, OwnBorder::Emit, extent, None)?;
+    super::super::box_outline::record(outline, sink, OwnBorder::Emit, extent)?;
+    super::super::box_shadow::record(shadows, first_own, sink, OwnBorder::Emit, extent)
 }
 
 #[allow(
@@ -155,7 +161,6 @@ pub(crate) fn place_table(
 
     let left_inset = border.left.used_width() + padding.left.get();
     let right_inset = border.right.used_width() + padding.right.get();
-    let left = outer_left + margin.left.get() + left_inset;
     let filled = outer_width - margin.left.get() - margin.right.get() - left_inset - right_inset;
     let declared_content = |declared: f32| match node.box_sizing {
         crate::contracts::BoxSizing::ContentBox => declared,
@@ -169,30 +174,60 @@ pub(crate) fn place_table(
         crate::contracts::Width::Percent(fraction) => declared_content(outer_width * fraction),
     };
 
+    let mut solved = available;
+    let mut column_widths: Vec<f32> = Vec::new();
+    if !rows.is_empty() {
+        let (used, widths) = if table.layout == crate::contracts::TableLayout::Fixed
+            && !matches!(width, crate::contracts::Width::Auto)
+        {
+            let requests = fixed::requests_of(&rows)?;
+            let solved_fixed =
+                fixed::solve(fixed::grid_columns(&rows), &requests, available, across);
+            fixed::release_cell_widths(&mut rows);
+            (solved_fixed.used, solved_fixed.widths)
+        } else {
+            let intrinsics = column_intrinsics(&rows, across)?;
+            let used = used_table_width(
+                available,
+                &intrinsics,
+                matches!(width, crate::contracts::Width::Auto),
+                across,
+            );
+            (used, solve_columns(&intrinsics, used, across))
+        };
+        solved = used;
+        column_widths = widths;
+    }
+
+    let left_margin = crate::layout::widths::resolved_left_margin(
+        outer_width,
+        solved,
+        left_inset + right_inset,
+        crate::layout::widths::FixedSides {
+            left: margin.left.get(),
+            right: margin.right.get(),
+        },
+        node.auto_margins,
+    );
+    let left = outer_left + left_margin + left_inset;
+
     let own: &[crate::fragments::AnchorId] = if rowless { &table_marks } else { &[] };
     pend_marks(sink, own.iter(), left)?;
 
+    let (below, strays): (Vec<BoxNode>, Vec<BoxNode>) = strays
+        .into_iter()
+        .partition(|stray| stray.caption_side == Some(crate::contracts::CaptionSide::Bottom));
     let strays_top = *cursor;
-    place_strays(strays, left, available, cursor, pending, sink)?;
+
+    place_strays(strays, left, solved, cursor, pending, sink)?;
     let strays_height = *cursor - strays_top;
 
-    let mut solved = available;
     if !rows.is_empty() {
-        let intrinsics = column_intrinsics(&rows, across)?;
-        let used = used_table_width(
-            available,
-            &intrinsics,
-            matches!(width, crate::contracts::Width::Auto),
-            across,
-        );
-        solved = used;
-        let widths = solve_columns(&intrinsics, used, across);
-
         *cursor += down;
         mark_top(sink, &table_marks, left, table_top)?;
         let grid = RowGrid {
             left,
-            widths: &widths,
+            widths: &column_widths,
             spacing: across,
             down,
             columns: &columns,
@@ -225,17 +260,24 @@ pub(crate) fn place_table(
         border,
         node.surface,
         node.paints,
+        node.outline,
+        &node.shadows,
         sink,
         Extent {
             first_unit,
 
+            first_record: sink.decorations.len(),
+
             top: Some(table_top),
             empty_top: table_top,
+            ink: node.marks.paints(),
             bottom: *cursor,
             left: left - left_inset,
             width: solved + left_inset + right_inset,
         },
     )?;
+
+    place_strays(below, left, solved, cursor, pending, sink)?;
 
     pend_marks(sink, trailing_marks.iter(), left)?;
 

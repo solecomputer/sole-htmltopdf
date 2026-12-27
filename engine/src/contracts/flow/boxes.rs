@@ -1,7 +1,65 @@
 use crate::contracts::{
-    BorderEdges, Display, Edges, FlexAlign, FlexDirection, FlexFactor, FlexJustify, FontSize,
-    Length, Rgb, Surface, TextAlign, Width,
+    BorderEdges, Display, Edges, FlexAlign, FlexDirection, FlexFactor, FlexJustify, FlexWrap,
+    FontSize, Length, Rgb, Surface, TextAlign, Width,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ObjectFit {
+    #[default]
+    Fill,
+    Contain,
+    ScaleDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ObjectPosition {
+    across: f32,
+    down: f32,
+}
+
+impl ObjectPosition {
+    #[must_use]
+    pub(crate) fn new(across: f32, down: f32) -> Option<Self> {
+        ((0.0..=1.0).contains(&across) && (0.0..=1.0).contains(&down))
+            .then_some(Self { across, down })
+    }
+
+    #[must_use]
+    pub(crate) fn offset(self, spare_width: f32, spare_height: f32) -> (f32, f32) {
+        (spare_width * self.across, spare_height * self.down)
+    }
+}
+
+impl Default for ObjectPosition {
+    fn default() -> Self {
+        Self {
+            across: 0.5,
+            down: 0.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct PictureStyle {
+    pub(crate) heights: PictureHeights,
+    pub(crate) fit: ObjectFit,
+    pub(crate) position: ObjectPosition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct PictureHeights {
+    pub(crate) height: Width,
+    pub(crate) min: Width,
+    pub(crate) max: Width,
+}
+
+impl PictureHeights {
+    pub(crate) const NONE: Self = Self {
+        height: Width::Auto,
+        min: Width::Auto,
+        max: Width::Auto,
+    };
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BoxMarker {
@@ -47,11 +105,19 @@ pub struct BoxNode {
     pub border: BorderEdges,
     pub line_height: Length,
 
+    pub(crate) text_indent: f32,
+
     pub(crate) column_count: Option<u32>,
 
     pub(crate) column_width: Option<Length>,
 
     pub(crate) column_gap: ColumnGapBox,
+
+    pub(crate) column_rule: Option<crate::contracts::ColumnRule>,
+
+    pub(crate) outline: Option<crate::contracts::BoxOutline>,
+
+    pub(crate) shadows: Vec<crate::contracts::UsedShadow>,
 
     pub width: Width,
     pub(crate) box_sizing: crate::contracts::BoxSizing,
@@ -61,6 +127,8 @@ pub struct BoxNode {
     pub(crate) column_span: crate::contracts::ColumnSpan,
 
     pub(crate) declared_table_height: Option<f32>,
+
+    pub(crate) caption_side: Option<crate::contracts::CaptionSide>,
     pub(crate) page_breaks: crate::contracts::PageBreaks,
 
     pub(crate) marker: Option<BoxMarker>,
@@ -68,6 +136,7 @@ pub struct BoxNode {
     pub(crate) flex_container: BoxFlexContainer,
     pub(crate) flex_item: BoxFlexItem,
     pub text_align: TextAlign,
+    pub text_align_last: Option<TextAlign>,
 
     pub face: crate::metrics::Face,
     pub(crate) authored_face: Option<crate::font::AuthoredFace>,
@@ -76,13 +145,24 @@ pub struct BoxNode {
 
     pub surface: Surface,
 
+    pub(crate) surface_declared: bool,
+
     pub paints: bool,
     pub children: Vec<BoxNode>,
 
     pub(crate) marks: crate::contracts::TextMarks,
     pub(crate) white_space: crate::contracts::WhiteSpace,
+    pub(crate) tab_size: crate::contracts::TabSize,
+
+    pub(crate) word_wrap: crate::contracts::WordWrap,
 
     pub(crate) min_width: Width,
+
+    pub(crate) min_height: f32,
+
+    pub(crate) picture_style: PictureStyle,
+
+    pub(crate) border_radius: crate::contracts::RadiusSpec,
 
     pub(crate) max_width: Width,
     pub(crate) table: crate::contracts::TableStyle,
@@ -91,6 +171,7 @@ pub struct BoxNode {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct BoxFlexContainer {
     pub(crate) direction: FlexDirection,
+    pub(crate) wrap: FlexWrap,
     pub(crate) justify: FlexJustify,
     pub(crate) align_items: FlexAlign,
     pub(crate) row_gap: Length,
@@ -101,6 +182,7 @@ impl Default for BoxFlexContainer {
     fn default() -> Self {
         Self {
             direction: FlexDirection::Row,
+            wrap: FlexWrap::Nowrap,
             justify: FlexJustify::Start,
             align_items: FlexAlign::Stretch,
             row_gap: Length::ZERO,
@@ -183,6 +265,8 @@ pub enum InlineContent {
 #[non_exhaustive]
 pub struct PlacedImage {
     pub asset: usize,
+
+    pub(crate) natural: (f32, f32),
 
     pub width: f32,
     pub height: f32,

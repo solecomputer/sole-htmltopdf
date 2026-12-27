@@ -120,16 +120,16 @@ pub(crate) fn jpeg_labelled(
     frame.extend_from_slice(&width.to_be_bytes());
     frame.push(components);
     for id in 0..components {
-        
-        
-        
+
+
+
         frame.extend_from_slice(&[ids.get(usize::from(id)).copied().unwrap_or(id + 1), 0x11, 0]);
     }
     out.extend_from_slice(&[0xFF, sof]);
     out.extend_from_slice(&u16::try_from(frame.len() + 2).expect("fits").to_be_bytes());
     out.extend_from_slice(&frame);
-    
-    
+
+
     out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, components, 1, 0, 0, 63, 0]);
     out.extend_from_slice(&[0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56]);
     out.extend_from_slice(&[0xFF, 0xD9]);

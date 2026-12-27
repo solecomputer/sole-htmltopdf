@@ -275,6 +275,7 @@ pub(crate) enum MediaResolution {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MediaEnvironment {
+    pub(crate) paper: PageSize,
     pub(crate) medium: Evaluated,
     pub(crate) resolution: MediaResolution,
 }
@@ -291,6 +292,7 @@ impl MediaEnvironment {
             },
         };
         Self {
+            paper: self.paper,
             medium: self.medium,
             resolution,
         }

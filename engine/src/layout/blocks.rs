@@ -31,6 +31,8 @@ pub(crate) fn flow(
     let mut breaks = crate::layout::Breaks::default();
     let requested = break_requests(&boxes.root).saturating_add(row_avoid_requests(&boxes.root));
     let unkept = unkeepable(&boxes.root);
+
+    let radius_declared = radius_requests(&boxes.root);
     let mut sink = Sink {
         breaks: Some(&mut breaks),
         measuring: false,
@@ -82,6 +84,7 @@ pub(crate) fn flow(
         columns,
         unmeasured_baselines,
         borders_not_enclosing: not_enclosing,
+        radius_declared,
         trimmed_leading,
         escaped,
         overrun,
@@ -89,6 +92,31 @@ pub(crate) fn flow(
         limited,
         content_height: Length::try_new(content_bottom, "computing the content height")?,
     })
+}
+
+fn asks_for_rounding(node: &BoxNode) -> bool {
+    let own_colour =
+        matches!(node.surface, crate::contracts::Surface::Colour(_)) && node.surface_declared;
+    let picture = matches!(
+        node.content,
+        crate::contracts::InlineContent::Replaced(_)
+            | crate::contracts::InlineContent::Placed(_)
+            | crate::contracts::InlineContent::Vector(_)
+    );
+
+    let highlight = node.display == Display::Inline && node.marks.highlight.is_some();
+
+    let paints =
+        own_colour || node.border.any() || picture || highlight || !node.shadows.is_empty();
+
+    paints && node.marks.paints() && !node.border_radius.is_square()
+}
+
+fn radius_requests(node: &BoxNode) -> usize {
+    node.children
+        .iter()
+        .map(radius_requests)
+        .fold(usize::from(asks_for_rounding(node)), usize::saturating_add)
 }
 
 fn break_requests(node: &BoxNode) -> usize {
@@ -140,14 +168,30 @@ fn unkeepable(node: &BoxNode) -> usize {
 pub(super) struct Extent {
     pub(super) first_unit: usize,
 
+    pub(super) first_record: usize,
+
     pub(super) top: Option<f32>,
 
     pub(super) empty_top: f32,
+
+    pub(super) ink: bool,
     pub(super) bottom: f32,
 
     pub(super) left: f32,
 
     pub(super) width: f32,
+}
+
+pub(super) fn begins_at(units: &FlowUnits, extent: &Extent, inside: &[BoxPaint]) -> f32 {
+    let first = units
+        .as_slice()
+        .get(extent.first_unit)
+        .map_or(extent.empty_top, |unit| unit.top().get());
+    inside
+        .iter()
+        .filter(|paint| paint.members().contains(&extent.first_unit))
+        .filter_map(|paint| paint.vertical().map(|(top, _)| top))
+        .fold(first, f32::min)
 }
 
 pub(super) fn record_border(
@@ -157,6 +201,7 @@ pub(super) fn record_border(
     sink: &mut Sink<'_>,
     own: OwnBorder,
     extent: Extent,
+    rounding: Option<&super::rounding::RoundingAsk>,
 ) -> Result<(), Error> {
     let coloured = matches!(surface, crate::contracts::Surface::Colour(_));
     let anything = border.any() || paints || coloured;
@@ -164,7 +209,15 @@ pub(super) fn record_border(
         return Ok(());
     }
 
+    let border = if extent.ink {
+        border
+    } else {
+        crate::contracts::BorderEdges::default()
+    };
+
     let members: Vec<usize> = (extent.first_unit..sink.units.len()).collect();
+
+    let held = members.clone();
 
     let members = if members.is_empty() {
         let top = extent.top.unwrap_or(extent.empty_top);
@@ -192,24 +245,42 @@ pub(super) fn record_border(
         members
     };
 
-    if let crate::contracts::Surface::Colour(colour) = surface {
-        let box_top = match extent.top {
-            Some(value) => value,
-            None => sink
-                .units
-                .as_slice()
-                .get(extent.first_unit)
-                .map_or(extent.empty_top, |unit| unit.top().get()),
-        };
+    let inside = sink
+        .decorations
+        .get(extent.first_record..)
+        .unwrap_or_default();
+    let box_top = extent
+        .top
+        .unwrap_or_else(|| begins_at(sink.units, &extent, inside));
 
-        sink.decorations.push(BoxPaint::Fill(Backdrop::new(
+    let round = super::rounding::decide(
+        rounding,
+        sink.breaks.is_some(),
+        &super::rounding::Placed {
+            border,
+            units: &*sink.units,
+            members: &held,
+            inside,
+            id: sink.decorations.len(),
+            width: extent.width,
+            top: box_top,
+            bottom: extent.bottom,
+        },
+    );
+
+    if let crate::contracts::Surface::Colour(colour) = surface {
+        let fill = Backdrop::new(
             Length::try_new(box_top, "a backdrop's top")?,
             Length::try_new(extent.bottom, "a backdrop's bottom")?,
             Length::try_new(extent.left, "a backdrop's left")?,
             Length::try_new(extent.width, "a backdrop's width")?,
             colour,
             members.clone(),
-        )?));
+        )?;
+        sink.decorations.push(BoxPaint::Fill(match round {
+            Some(round) => fill.rounded_as(round),
+            None => fill,
+        }));
     }
     if !border.any() {
         return Ok(());
@@ -228,7 +299,10 @@ pub(super) fn record_border(
         members,
         sink.units,
     ) {
-        Ok(decoration) => sink.decorations.push(BoxPaint::Border(decoration)),
+        Ok(decoration) => sink.decorations.push(BoxPaint::Border(match round {
+            Some(round) => decoration.rounded_as(round),
+            None => decoration,
+        })),
         Err(Error::DecorationExtentDisagreesWithMembers { .. }) => {
             *sink.not_enclosing = sink.not_enclosing.saturating_add(1);
         }
@@ -243,7 +317,7 @@ pub(super) fn record_border(
     reason = "one inward/outward box walk owns the paired box-model geometry; splitting it would duplicate or conceal that lifecycle"
 )]
 pub(super) fn place(
-    node: BoxNode,
+    mut node: BoxNode,
     outer: crate::contracts::UsableWidth,
     cursor: &mut f32,
     pending: &mut Collapse,
@@ -319,16 +393,23 @@ pub(super) fn place(
         || node.border.right.used_width() > 0.0
         || node.border.top.used_width() > 0.0
         || node.border.bottom.used_width() > 0.0;
+
+    let ring_reach = node
+        .outline
+        .map_or(0.0, |outline| outline.outward().max(0.0));
     record_if_off_the_sheet(
         sink,
-        painted_left,
-        painted_extent,
+        painted_left - ring_reach,
+        painted_extent + 2.0 * ring_reach,
         node.width,
         node.min_width,
-        paints,
+        paints || node.outline.is_some(),
     );
 
     let node_paints = node.paints;
+    let node_ink = node.marks.paints();
+    let node_outline = node.outline;
+    let node_shadows = std::mem::take(&mut node.shadows);
     let node_style = BoxStyle {
         lines: if matches!(node.display, Display::Flex | Display::InlineFlex) {
             crate::contracts::LineLimits::default()
@@ -338,22 +419,30 @@ pub(super) fn place(
 
         marks: node.marks.clone(),
         white_space: node.white_space,
+        tab_size: node.tab_size,
+        word_wrap: node.word_wrap,
         link: node.link.clone(),
         face: node.face,
         authored_face: node.authored_face.clone(),
         font_size: node.font_size,
         line_height: node.line_height,
+        text_indent: node.text_indent,
         text_align: node.text_align,
+        text_align_last: node.text_align_last,
         colour: node.colour,
         surface: node.surface,
         band: crate::contracts::Band::of(node.surface, painted_left, painted_extent)?,
     };
 
+    let mut indent = node_style.text_indent;
+
     let first_unit = sink.units.len();
+    let first_record = sink.decorations.len();
 
     let own_border = node.border;
     let inside = node.page_breaks.inside;
 
+    let wants_floor = node.min_height > 0.0;
     pending.absorb(node.margin.top.get());
 
     let border_box_top = if node.border.top.used_width() > 0.0 || node.padding.top.get() > 0.0 {
@@ -361,9 +450,13 @@ pub(super) fn place(
         let top = *cursor;
         *cursor += node.border.top.used_width() + node.padding.top.get();
         Some(top)
+    } else if wants_floor {
+        pending.flush_into(cursor);
+        Some(*cursor)
     } else {
         None
     };
+    let content_start = *cursor;
 
     if let Some(anchor) = node.anchor {
         let at_left =
@@ -380,14 +473,42 @@ pub(super) fn place(
 
     let mut inline: Vec<InlinePiece> = Vec::new();
 
-    let bottom_edge = node.border.bottom.used_width() + node.padding.bottom.get();
+    let mut bottom_edge = node.border.bottom.used_width() + node.padding.bottom.get();
+
+    let content_floor = if node.box_sizing == crate::contracts::BoxSizing::BorderBox {
+        (node.min_height - bottom_edge - node.border.top.used_width() - node.padding.top.get())
+            .max(0.0)
+    } else {
+        node.min_height
+    };
     let node_display = node.display;
-    let (image_width, image_max_width) = (node.width, node.max_width);
+    let asks = asks_for_rounding(&node);
+    let radius_spec = node.border_radius;
+    let (padding_top, padding_bottom) = (node.padding.top.get(), node.padding.bottom.get());
+    let mut laid_as_columns = false;
+
+    let share = crate::contracts::Spacing::points;
+    let image_width = match node.width {
+        crate::contracts::Width::Percent(_) => crate::contracts::Width::Fixed(share(available)),
+        kept @ (crate::contracts::Width::Auto | crate::contracts::Width::Fixed(_)) => kept,
+    };
+    let image_max_width = match (node.width, node.max_width) {
+        (crate::contracts::Width::Percent(_), crate::contracts::Width::Percent(fraction)) => {
+            crate::contracts::Width::Fixed(share(filled * fraction))
+        }
+        (crate::contracts::Width::Auto | crate::contracts::Width::Fixed(_), cap)
+        | (
+            crate::contracts::Width::Percent(_),
+            cap @ (crate::contracts::Width::Auto | crate::contracts::Width::Fixed(_)),
+        ) => cap,
+    };
+    let picture_style = node.picture_style;
     let flex_container = node.flex_container;
 
     let column_count = node.column_count;
     let column_width = node.column_width;
     let column_gap = node.column_gap;
+    let column_rule = node.column_rule;
     let BoxNode {
         content,
         children,
@@ -411,23 +532,31 @@ pub(super) fn place(
         InlineContent::Text(text) => inline.push(InlinePiece::Run(Run::of(&node_style, text))),
 
         InlineContent::Placed(image) => {
-            inline.push(InlinePiece::Image(Picture::new(
-                image,
-                node_style.link.clone(),
-                image_width,
-                image_max_width,
-                node_style.font_size,
-            )));
+            inline.push(InlinePiece::Image(
+                Picture::new(
+                    image,
+                    node_style.link.clone(),
+                    image_width,
+                    image_max_width,
+                    picture_style,
+                    node_style.font_size,
+                )
+                .seen(&node_style.marks),
+            ));
         }
 
         InlineContent::Vector(graphic) => {
-            inline.push(InlinePiece::Image(Picture::vector(
-                graphic,
-                node_style.link.clone(),
-                image_width,
-                image_max_width,
-                node_style.font_size,
-            )));
+            inline.push(InlinePiece::Image(
+                Picture::vector(
+                    graphic,
+                    node_style.link.clone(),
+                    image_width,
+                    image_max_width,
+                    picture_style,
+                    node_style.font_size,
+                )
+                .seen(&node_style.marks),
+            ));
         }
 
         InlineContent::Replaced(_) => {}
@@ -440,6 +569,7 @@ pub(super) fn place(
         emit_pieces(
             &mut inline,
             &node_style,
+            &mut indent,
             left,
             available,
             cursor,
@@ -470,9 +600,11 @@ pub(super) fn place(
     } else if let Some(count) =
         page_multicol_count(column_count, column_width, column_gap, available, sink)
     {
+        laid_as_columns = true;
         emit_pieces(
             &mut inline,
             &node_style,
+            &mut indent,
             left,
             available,
             cursor,
@@ -487,6 +619,7 @@ pub(super) fn place(
             node_style.band,
             left,
             available,
+            column_rule,
             cursor,
             pending,
             sink,
@@ -496,6 +629,7 @@ pub(super) fn place(
             children,
             &mut inline,
             &node_style,
+            &mut indent,
             left,
             available,
             cursor,
@@ -506,6 +640,7 @@ pub(super) fn place(
     emit_pieces(
         &mut inline,
         &node_style,
+        &mut indent,
         left,
         available,
         cursor,
@@ -525,24 +660,48 @@ pub(super) fn place(
         )?;
     }
 
+    if wants_floor {
+        let used = *cursor + pending.value() - content_start;
+
+        pending.flush_into(cursor);
+        bottom_edge += (content_floor - used).max(0.0);
+    }
+
     let empty_top = close_bottom_edge(bottom_edge, cursor, pending);
     sink.keep(inside, first_unit, border_box_top, *cursor);
+    let extent = Extent {
+        first_unit,
+        first_record,
+        top: border_box_top,
+        empty_top,
+        ink: node_ink,
+        bottom: *cursor,
+
+        left: left - node_left_inset,
+        width: available + node_left_inset + node_right_inset,
+    };
+
+    let first_own = sink.decorations.len();
     record_border(
         own_border,
         node_style.surface,
         node_paints,
         sink,
         own,
-        Extent {
-            first_unit,
-            top: border_box_top,
-            empty_top,
-            bottom: *cursor,
-
-            left: left - node_left_inset,
-            width: available + node_left_inset + node_right_inset,
-        },
+        extent,
+        Some(&super::rounding::RoundingAsk {
+            spec: radius_spec,
+            font_size: node_style.font_size,
+            plain: matches!(node_display, Display::Block)
+                && !is_picture
+                && !laid_as_columns
+                && asks,
+            padding_top,
+            padding_bottom,
+        }),
     )?;
+    super::box_outline::record(node_outline, sink, own, extent)?;
+    super::box_shadow::record(&node_shadows, first_own, sink, own, extent)?;
 
     pending.absorb(node.margin.bottom.get());
     Ok(())
@@ -583,6 +742,7 @@ pub(super) fn place_children(
     children: Vec<BoxNode>,
     inline: &mut Vec<InlinePiece>,
     node_style: &BoxStyle,
+    indent: &mut f32,
     left: f32,
     available: f32,
     cursor: &mut f32,
@@ -601,7 +761,9 @@ pub(super) fn place_children(
             Default::default()
         };
         if before != crate::contracts::PageBreak::Auto {
-            emit_pieces(inline, node_style, left, available, cursor, pending, sink)?;
+            emit_pieces(
+                inline, node_style, indent, left, available, cursor, pending, sink,
+            )?;
             sink.request_break(before, cursor, pending);
         }
 
@@ -617,13 +779,19 @@ pub(super) fn place_children(
             Display::InlineBlock => inline.push(InlinePiece::InlineBlock(Box::new(child))),
 
             Display::Table => {
-                emit_pieces(inline, node_style, left, available, cursor, pending, sink)?;
+                emit_pieces(
+                    inline, node_style, indent, left, available, cursor, pending, sink,
+                )?;
                 place_table(child, left, available, cursor, pending, sink)?;
+
+                *indent = 0.0;
             }
 
             Display::Column | Display::ColumnGroup => {}
             Display::Block | Display::Flex | Display::RowGroup | Display::Row | Display::Cell => {
-                emit_pieces(inline, node_style, left, available, cursor, pending, sink)?;
+                emit_pieces(
+                    inline, node_style, indent, left, available, cursor, pending, sink,
+                )?;
                 place(
                     child,
                     crate::contracts::UsableWidth::span(left, available)?,
@@ -632,10 +800,13 @@ pub(super) fn place_children(
                     sink,
                     OwnBorder::Emit,
                 )?;
+                *indent = 0.0;
             }
         }
         if after != crate::contracts::PageBreak::Auto {
-            emit_pieces(inline, node_style, left, available, cursor, pending, sink)?;
+            emit_pieces(
+                inline, node_style, indent, left, available, cursor, pending, sink,
+            )?;
             sink.request_break(after, cursor, pending);
         }
     }

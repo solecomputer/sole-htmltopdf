@@ -154,8 +154,10 @@ mark { background-color: yellow; color: black }
 
 
 
+
 center { display: block; text-align: center }
 small { font-size: 0.83em }
+big { font-size: larger }
 
 
 
@@ -195,7 +197,12 @@ td, th { display: table-cell }
 
 
 
-th { font-weight: bold }
+
+
+
+
+
+th { font-weight: bold; text-align: center }
 
 
 
@@ -257,3 +264,15 @@ hr { color: gray; border-top: 1px solid gray; margin: 0.5em 0 }
 
 
 @media print { html { orphans: 2; widows: 2 } }
+
+
+
+
+
+
+
+
+
+
+q::before { content: open-quote }
+q::after { content: close-quote }

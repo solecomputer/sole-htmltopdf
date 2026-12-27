@@ -23,10 +23,16 @@ pub(super) fn value_of(name: &str, parser: &mut cssparser::Parser<'_, '_>) -> Op
             _ => Outcome::Malformed,
         },
         "flex-wrap" => match keyword(parser).as_deref() {
-            Some("nowrap") => Outcome::Value(Property::FlexContainer(FlexContainerUpdate::Nowrap)),
-            Some("wrap" | "wrap-reverse") => Outcome::Refused("flex-wrap: wrap".to_owned()),
-            _ => Outcome::Malformed,
+            Some(word) => match wrap_word(word) {
+                Wrapping::Is(value) => {
+                    Outcome::Value(Property::FlexContainer(FlexContainerUpdate::Wrap(value)))
+                }
+                Wrapping::Reversed => Outcome::Refused("flex-wrap: wrap-reverse".to_owned()),
+                Wrapping::Not => Outcome::Malformed,
+            },
+            None => Outcome::Malformed,
         },
+        "flex-flow" => flex_flow(parser),
         "justify-content" => parse_justify(parser)
             .map(|value| Property::FlexContainer(FlexContainerUpdate::Justify(value)))
             .map_or(Outcome::Malformed, Outcome::Value),
@@ -68,7 +74,7 @@ pub(super) fn value_of(name: &str, parser: &mut cssparser::Parser<'_, '_>) -> Op
             FlexShorthand::Malformed => Outcome::Malformed,
         },
         "order" => match parser.expect_integer() {
-            Ok(_) => Outcome::Refused("order".to_owned()),
+            Ok(value) => Outcome::Value(Property::FlexItem(FlexItemUpdate::Order(value))),
             Err(_) => Outcome::Malformed,
         },
         _ => return None,
@@ -152,23 +158,7 @@ fn gap_component(parser: &mut cssparser::Parser<'_, '_>) -> Option<GapComponent>
     non_negative(parser.try_parse(parse_length_value).ok()?).map(GapComponent::Length)
 }
 
-fn rem_refusal(parser: &mut cssparser::Parser<'_, '_>, name: &str) -> Option<Outcome> {
-    let start = parser.state();
-    let mut contains_rem = false;
-    while let Ok(token) = parser.next() {
-        contains_rem |= matches!(
-            token,
-            cssparser::Token::Dimension { unit, .. } if unit.eq_ignore_ascii_case("rem")
-        );
-    }
-    parser.reset(&start);
-    contains_rem.then(|| Outcome::Refused(format!("{name}: rem")))
-}
-
 fn row_gap_outcome(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
-    if let Some(refused) = rem_refusal(parser, "row-gap") {
-        return refused;
-    }
     let row = match gap_component(parser) {
         Some(GapComponent::Normal) => crate::contracts::Spacing::points(0.0),
         Some(GapComponent::Length(spacing)) => spacing,
@@ -181,9 +171,6 @@ fn row_gap_outcome(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
 }
 
 fn column_gap_outcome(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
-    if let Some(refused) = rem_refusal(parser, "column-gap") {
-        return refused;
-    }
     match gap_component(parser) {
         Some(component) => Outcome::Value(Property::FlexContainer(FlexContainerUpdate::ColumnGap(
             declared(component),
@@ -193,9 +180,6 @@ fn column_gap_outcome(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
 }
 
 fn gap_shorthand_outcome(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
-    if let Some(refused) = rem_refusal(parser, "gap") {
-        return refused;
-    }
     let Some(first) = gap_component(parser) else {
         return Outcome::Malformed;
     };
@@ -241,7 +225,7 @@ fn parse_factor(parser: &mut cssparser::Parser<'_, '_>) -> Option<crate::contrac
 }
 
 fn non_negative(spacing: crate::contracts::Spacing) -> Option<crate::contracts::Spacing> {
-    (spacing.points >= 0.0 && spacing.em >= 0.0).then_some(spacing)
+    (!spacing.is_negative()).then_some(spacing)
 }
 
 fn parse_basis(parser: &mut cssparser::Parser<'_, '_>) -> Option<crate::contracts::FlexBasis> {
@@ -316,4 +300,153 @@ fn parse_flex(parser: &mut cssparser::Parser<'_, '_>) -> FlexShorthand {
         shrink,
         basis,
     }
+}
+
+enum Wrapping {
+    Is(crate::contracts::FlexWrap),
+    Reversed,
+    Not,
+}
+
+fn wrap_word(word: &str) -> Wrapping {
+    match word {
+        "nowrap" => Wrapping::Is(crate::contracts::FlexWrap::Nowrap),
+        "wrap" => Wrapping::Is(crate::contracts::FlexWrap::Wrap),
+        "wrap-reverse" => Wrapping::Reversed,
+        _ => Wrapping::Not,
+    }
+}
+
+fn flex_flow(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
+    use crate::contracts::{FlexDirection, FlexWrap};
+    let mut direction = None;
+    let mut wrap = None;
+    while let Some(word) = keyword(parser) {
+        match word.as_str() {
+            "row" if direction.is_none() => direction = Some(FlexDirection::Row),
+            "column" if direction.is_none() => direction = Some(FlexDirection::Column),
+            "row-reverse" | "column-reverse" => {
+                return Outcome::Refused("flex-flow: reverse".to_owned());
+            }
+            other => match wrap_word(other) {
+                Wrapping::Is(value) if wrap.is_none() => wrap = Some(value),
+                Wrapping::Reversed => {
+                    return Outcome::Refused("flex-flow: wrap-reverse".to_owned());
+                }
+                Wrapping::Is(_) | Wrapping::Not => return Outcome::Malformed,
+            },
+        }
+    }
+    if direction.is_none() && wrap.is_none() {
+        return Outcome::Malformed;
+    }
+    Outcome::Value(Property::FlexContainer(FlexContainerUpdate::Flow(
+        direction.unwrap_or(FlexDirection::Row),
+        wrap.unwrap_or(FlexWrap::Nowrap),
+    )))
+}
+
+#[must_use = "unsupported repetitions must leave the numeric grammar intact"]
+fn automatic_tracks(
+    parser: &mut cssparser::Parser<'_, '_>,
+) -> Result<crate::contracts::GridTracks<super::contracts::DeclaredTrackMinimum>, ()> {
+    use crate::contracts::GridTracks;
+    let keyword = parser.expect_ident().map_err(|_| ())?.to_ascii_lowercase();
+    parser.expect_comma().map_err(|_| ())?;
+    parser.expect_function_matching("minmax").map_err(|_| ())?;
+    let minimum = parser
+        .parse_nested_block(|p| {
+            let cssparser::Token::Dimension { value, unit, .. } = p.next()? else {
+                return Err(p.new_custom_error::<(), ()>(()));
+            };
+
+            let minimum = super::contracts::DeclaredTrackMinimum::from_dimension(*value, unit)
+                .ok_or_else(|| p.new_custom_error::<(), ()>(()))?;
+            p.expect_comma()?;
+            fraction_track(p).map_err(|()| p.new_custom_error::<(), ()>(()))?;
+            Ok(minimum)
+        })
+        .map_err(|_| ())?;
+    match keyword.as_str() {
+        "auto-fit" => Ok(GridTracks::Fit(minimum)),
+        "auto-fill" => Ok(GridTracks::Fill(minimum)),
+        _ => Err(()),
+    }
+}
+
+pub(super) fn grid_columns(parser: &mut cssparser::Parser<'_, '_>) -> Outcome {
+    if parser
+        .try_parse(|p| p.expect_ident_matching("none"))
+        .is_ok()
+    {
+        return Outcome::Value(Property::GridColumns(None));
+    }
+    let count = if parser
+        .try_parse(|p| p.expect_function_matching("repeat"))
+        .is_ok()
+    {
+        parser
+            .parse_nested_block(|p| {
+                if let Ok(automatic) = p.try_parse(automatic_tracks) {
+                    return Ok(automatic);
+                }
+                let count = p.expect_integer()?;
+                p.expect_comma()?;
+                equal_track(p).map_err(|()| p.new_custom_error::<(), ()>(()))?;
+                u16::try_from(count)
+                    .ok()
+                    .and_then(std::num::NonZeroU16::new)
+                    .map(crate::contracts::GridTracks::Fixed)
+                    .ok_or_else(|| p.new_custom_error::<(), ()>(()))
+            })
+            .ok()
+    } else {
+        let mut count = 0_u16;
+        while parser.try_parse(equal_track).is_ok() {
+            let Some(next) = count.checked_add(1) else {
+                return Outcome::Refused("grid-template-columns: too many tracks".to_owned());
+            };
+            count = next;
+        }
+        std::num::NonZeroU16::new(count).map(crate::contracts::GridTracks::Fixed)
+    };
+    match count {
+        Some(n) if super::colour_function::nothing_but_important_left(parser) => {
+            Outcome::Value(Property::GridColumns(Some(n)))
+        }
+        Some(_) | None => Outcome::Refused(
+            "grid-template-columns: expected equal 1fr tracks, repeat(count, 1fr) or auto-fit/auto-fill with minmax(positive absolute, em or rem length, 1fr)".to_owned(),
+        ),
+    }
+}
+
+#[must_use = "an unsupported track must not consume a prefix of a template"]
+fn equal_track(parser: &mut cssparser::Parser<'_, '_>) -> Result<(), ()> {
+    if parser
+        .try_parse(|p| p.expect_function_matching("minmax"))
+        .is_ok()
+    {
+        return parser
+            .parse_nested_block(|p| {
+                if p.expect_number()? != 0.0 {
+                    return Err(p.new_custom_error::<(), ()>(()));
+                }
+                p.expect_comma()?;
+                fraction_track(p).map_err(|()| p.new_custom_error::<(), ()>(()))
+            })
+            .map_err(|_| ());
+    }
+    fraction_track(parser)
+}
+
+#[must_use = "only one fraction fits the equal-track grammar"]
+fn fraction_track(parser: &mut cssparser::Parser<'_, '_>) -> Result<(), ()> {
+    if let Ok(cssparser::Token::Dimension {
+        value: 1.0, unit, ..
+    }) = parser.next()
+        && unit.eq_ignore_ascii_case("fr")
+    {
+        return Ok(());
+    }
+    Err(())
 }
