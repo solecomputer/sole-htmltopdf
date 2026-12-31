@@ -70,7 +70,7 @@ enum Leaves {
     Vertically,
 }
 
-fn path(content: &mut Content, outline: &RoundedOutline) {
+pub(super) fn path(content: &mut Content, outline: &RoundedOutline) {
     let left = outline.x.get();
     let bottom = outline.y.get();
     let right = left + outline.width.get();

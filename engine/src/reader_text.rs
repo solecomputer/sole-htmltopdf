@@ -1,5 +1,7 @@
+use read_fonts::TableProvider;
 use unicode_script::{Script, UnicodeScript as _};
 
+use crate::contracts::FallbackStyle;
 use crate::encoding;
 use crate::metrics::Face;
 
@@ -79,16 +81,48 @@ pub(crate) fn segments(text: &str) -> Vec<Segment<'_>> {
 }
 
 #[must_use]
-pub(crate) fn other_width(character: char) -> u16 {
+pub(crate) const fn fallback_source(style: FallbackStyle) -> &'static [u8] {
+    match style {
+        FallbackStyle::Regular => include_bytes!("../data/LiberationSans-Regular.ttf"),
+        FallbackStyle::Bold => include_bytes!("../data/LiberationSans-Bold.ttf"),
+        FallbackStyle::Italic => include_bytes!("../data/LiberationSans-Italic.ttf"),
+        FallbackStyle::BoldItalic => include_bytes!("../data/LiberationSans-BoldItalic.ttf"),
+    }
+}
+
+#[must_use]
+pub(crate) fn fallback_glyph(style: FallbackStyle, character: char) -> Option<(u16, f32)> {
+    if !matches!(
+        character.script(),
+        Script::Latin | Script::Greek | Script::Cyrillic
+    ) || !character.is_alphabetic()
+        || matches!(character, '\u{483}'..='\u{489}' | '\u{1dc0}'..='\u{1dff}')
+    {
+        return None;
+    }
+    let font = harfrust::FontRef::new(fallback_source(style)).ok()?;
+    let glyph = font.cmap().ok()?.map_codepoint(character)?;
+    let id = u16::try_from(glyph.to_u32()).ok()?;
+    let advance = font.hmtx().ok()?.advance(glyph)?;
+    let units = font.head().ok()?.units_per_em();
+    (id != 0 && advance != 0 && units != 0)
+        .then(|| (id, f32::from(advance) * 1_000.0 / f32::from(units)))
+}
+
+#[must_use]
+pub(crate) fn other_width(style: FallbackStyle, character: char) -> f32 {
+    if let Some((_, width)) = fallback_glyph(style, character) {
+        return width;
+    }
     if is_zero_width(character) {
-        0
+        0.0
     } else if matches!(
         character,
         '\u{2600}'..='\u{27bf}' | '\u{1f300}'..='\u{1faff}' | '\u{20000}'..='\u{3fffd}'
     ) {
-        FULL_WIDTH
+        f32::from(FULL_WIDTH)
     } else {
-        HALF_WIDTH
+        f32::from(HALF_WIDTH)
     }
 }
 
@@ -125,7 +159,7 @@ pub(crate) fn measure(face: Face, text: &str, size: f32) -> f32 {
             Lane::Other => segment
                 .text
                 .chars()
-                .map(|c| f32::from(other_width(c)) * size / 1_000.0)
+                .map(|c| other_width(face.into(), c) * size / 1_000.0)
                 .sum(),
         })
         .sum()

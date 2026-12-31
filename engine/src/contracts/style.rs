@@ -81,6 +81,7 @@ impl Rgb {
         let (behind_red, behind_green, behind_blue) = match surface {
             Surface::Canvas => Rgb::WHITE.channels(),
             Surface::Colour(colour) => colour.channels(),
+            Surface::Radial(image) => image.end.channels(),
         };
         let mix =
             |front: f32, behind: f32| (front * alpha + behind * (1.0 - alpha)).clamp(0.0, 1.0);
@@ -496,11 +497,25 @@ pub(crate) enum BoxSizing {
     BorderBox,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Radial {
+    pub(crate) shape: RadialShape,
+    pub(crate) start: Rgb,
+    pub(crate) end: Rgb,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RadialShape {
+    Circle,
+    Ellipse,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Surface {
     #[default]
     Canvas,
     Colour(Rgb),
+    Radial(Radial),
 }
 
 impl Surface {
@@ -509,6 +524,7 @@ impl Surface {
         match self {
             Self::Canvas => Rgb::WHITE,
             Self::Colour(colour) => colour,
+            Self::Radial(image) => image.end,
         }
     }
 }
@@ -549,6 +565,28 @@ pub enum FontFamily {
     Times,
     Helvetica,
     Courier,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum FallbackStyle {
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
+impl From<crate::metrics::Face> for FallbackStyle {
+    fn from(face: crate::metrics::Face) -> Self {
+        use crate::metrics::Face;
+        match face {
+            Face::TimesRoman | Face::Helvetica | Face::Courier => Self::Regular,
+            Face::TimesBold | Face::HelveticaBold | Face::CourierBold => Self::Bold,
+            Face::TimesItalic | Face::HelveticaOblique | Face::CourierOblique => Self::Italic,
+            Face::TimesBoldItalic | Face::HelveticaBoldOblique | Face::CourierBoldOblique => {
+                Self::BoldItalic
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

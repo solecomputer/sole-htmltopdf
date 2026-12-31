@@ -211,6 +211,10 @@ pub(crate) enum Property {
     BackgroundReset,
 
     BackgroundImage(Option<String>),
+    RadialImage {
+        image: crate::contracts::Radial,
+        shorthand: bool,
+    },
 
     Color(SpecifiedColour),
 

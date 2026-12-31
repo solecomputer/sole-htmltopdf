@@ -20,6 +20,6 @@ pub(crate) use box_outline::{Ends, OutlineRecord, Window};
 pub(crate) use box_shadow::{ShadowRecord, layers};
 pub(crate) use contracts::Breaks;
 
-pub(crate) use contracts::{Backdrop, BoxPaint, Decoration, RoundedBox};
+pub(crate) use contracts::{Backdrop, BoxPaint, Decoration, FillPaint, RoundedBox};
 pub(crate) use contracts::{ColumnLosses, EscapeCause, Escapes, LineOverruns};
 pub(crate) use sides::sides_of;

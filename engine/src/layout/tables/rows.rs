@@ -240,7 +240,7 @@ fn cell_shades(
                 width: Length::try_new(width, "the width of a cell")?,
                 colour,
             }],
-            Surface::Canvas => Vec::new(),
+            Surface::Canvas | Surface::Radial(_) => Vec::new(),
         });
     }
     if declared || frame.surfaces.is_empty() || place.columns() == 1 {
@@ -274,7 +274,7 @@ fn cell_shades(
                 width: Length::try_new(run_width, "the width of a cell")?,
                 colour,
             }),
-            Surface::Colour(_) | Surface::Canvas => {}
+            Surface::Colour(_) | Surface::Canvas | Surface::Radial(_) => {}
         }
     }
     Ok(shades)

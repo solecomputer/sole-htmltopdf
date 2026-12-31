@@ -504,6 +504,55 @@ fn backdrop_item(
     frame: ((Length, Length), Length, Scale, f32),
 ) -> Result<DisplayItem, Error> {
     let (anchor, layout_left, output, page_height) = frame;
+    if let Some(image) = fill.radial {
+        let outline = if let Some(radii) = fill.radii {
+            rounded_outline(fill.rect, radii, frame)?
+        } else {
+            let [x, y, width, height] =
+                flipped_edges(fill.rect, anchor, layout_left, output, page_height)?;
+            crate::contracts::RoundedOutline {
+                x,
+                y,
+                width,
+                height,
+                radii: [(Length::ZERO, Length::ZERO); 4],
+            }
+        };
+        let scale = output.get();
+        let half_width = image.width.get() * scale / 2.0;
+        let half_height = image.height.get() * scale / 2.0;
+        let centre = (
+            Length::try_new(
+                outline.x.get() + scale * image.x.get() + half_width,
+                "gradient centre x",
+            )?,
+            Length::try_new(
+                outline.y.get() + outline.height.get() - scale * image.y.get() - half_height,
+                "gradient centre y",
+            )?,
+        );
+
+        let (rx, ry) = match image.image.shape {
+            crate::contracts::RadialShape::Circle => {
+                let radius = half_width.hypot(half_height);
+                (radius, radius)
+            }
+            crate::contracts::RadialShape::Ellipse => (
+                half_width * std::f32::consts::SQRT_2,
+                half_height * std::f32::consts::SQRT_2,
+            ),
+        };
+        return Ok(DisplayItem::RadialFill {
+            outline,
+            centre,
+            radii: (
+                Length::try_new(rx, "gradient x radius")?,
+                Length::try_new(ry, "gradient y radius")?,
+            ),
+            start: image.image.start,
+            end: image.image.end,
+        });
+    }
     match fill.radii {
         None => rect_item(fill.rect, anchor, layout_left, output, page_height),
         Some(radii) => Ok(DisplayItem::RoundedFill {

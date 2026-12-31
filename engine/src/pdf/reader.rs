@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap};
 use pdf_writer::{Content, Finish, Name, Pdf, Rect, Ref, Str};
 
+use super::fonts::{self, EmbeddedFont, EmbeddedNames};
+use crate::contracts::FallbackStyle;
 use crate::reader_text::{self, Lane, Segment};
 
 const CODES_PER_FONT: usize = 65_535;
@@ -63,17 +65,23 @@ fn collection(lane: Lane) -> Option<Collection> {
     })
 }
 
+struct Bundled {
+    font: EmbeddedFont<()>,
+    codes: BTreeMap<char, u16>,
+}
+
 #[derive(Default)]
 pub(super) struct ReaderFonts {
     collections: BTreeMap<Lane, (BTreeSet<char>, Option<Ids>)>,
 
-    others: Vec<char>,
-    positions: BTreeMap<char, usize>,
+    others: Vec<(FallbackStyle, char)>,
+    positions: BTreeMap<(FallbackStyle, char), usize>,
     other_ids: Vec<Ids>,
+    bundled: BTreeMap<FallbackStyle, Bundled>,
 }
 
 impl ReaderFonts {
-    pub(super) fn record(&mut self, text: &str) {
+    pub(super) fn record(&mut self, text: &str, style: FallbackStyle) {
         for segment in reader_text::segments(text) {
             match segment.lane {
                 Lane::Base => {}
@@ -87,8 +95,8 @@ impl ReaderFonts {
                 Lane::Other => {
                     for character in segment.text.chars() {
                         let next = self.others.len();
-                        if *self.positions.entry(character).or_insert(next) == next {
-                            self.others.push(character);
+                        if *self.positions.entry((style, character)).or_insert(next) == next {
+                            self.others.push((style, character));
                         }
                     }
                 }
@@ -96,7 +104,47 @@ impl ReaderFonts {
         }
     }
 
-    pub(super) fn allocate(&mut self, alloc: &mut Ref) {
+    pub(super) fn allocate(
+        &mut self,
+        alloc: &mut Ref,
+        names: &mut EmbeddedNames,
+        subsets: &mut crate::contracts::Allowance<crate::contracts::SubsetBytes>,
+    ) {
+        for style in [
+            FallbackStyle::Regular,
+            FallbackStyle::Bold,
+            FallbackStyle::Italic,
+            FallbackStyle::BoldItalic,
+        ] {
+            let characters: Vec<_> = self
+                .others
+                .iter()
+                .filter_map(|&(requested, c)| (requested == style).then_some(c))
+                .collect();
+            if let Some(data) = fonts::bundled(style, &characters, names, subsets.remaining()) {
+                self.bundled.insert(
+                    style,
+                    Bundled {
+                        codes: data.codes(),
+                        font: data.install(alloc, names, subsets),
+                    },
+                );
+            }
+        }
+        self.others.retain(|(style, c)| {
+            !self
+                .bundled
+                .get(style)
+                .is_some_and(|face| face.codes.contains_key(c))
+        });
+        self.positions.clear();
+        self.positions.extend(
+            self.others
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, key)| (key, i)),
+        );
         for (_, ids) in self.collections.values_mut() {
             *ids = Some(Ids::allocate(alloc));
         }
@@ -116,10 +164,17 @@ impl ReaderFonts {
             .iter()
             .enumerate()
             .map(|(index, ids)| (other_resource(index), ids.type0));
-        named.chain(others).collect()
+        let bundled = self
+            .bundled
+            .values()
+            .map(|face| (face.font.resource().to_vec(), face.font.type0()));
+        named.chain(others).chain(bundled).collect()
     }
 
     pub(super) fn write(&self, pdf: &mut Pdf) {
+        for face in self.bundled.values() {
+            fonts::write_embedded_fonts(pdf, std::slice::from_ref(&face.font));
+        }
         for (lane, (characters, ids)) in &self.collections {
             if let (Some(font), Some(ids)) = (collection(*lane), *ids) {
                 let info = SystemInfo {
@@ -149,9 +204,9 @@ impl ReaderFonts {
                 ordering: Str(b"Identity"),
                 supplement: 0,
             };
-            let widths: Vec<u16> = characters
+            let widths: Vec<f32> = characters
                 .iter()
-                .map(|c| reader_text::other_width(*c))
+                .map(|&(style, c)| reader_text::other_width(style, c))
                 .collect();
             write_font(
                 pdf,
@@ -165,7 +220,7 @@ impl ReaderFonts {
             write_to_unicode(
                 pdf,
                 ids.cmap,
-                (1..=u16::MAX).zip(characters.iter().copied()),
+                (1..=u16::MAX).zip(characters.iter().map(|&(_, c)| c)),
             );
         }
     }
@@ -174,13 +229,13 @@ impl ReaderFonts {
         &self,
         content: &mut Content,
         segments: &[Segment<'_>],
-        base: &[u8],
+        base: crate::metrics::Face,
         size: f32,
     ) {
         for segment in segments {
             match segment.lane {
                 Lane::Base => {
-                    content.set_font(Name(base), size);
+                    content.set_font(Name(base.resource_name()), size);
                     content.show(Str(&crate::encoding::to_winansi(segment.text)));
                 }
                 Lane::Chinese | Lane::Japanese | Lane::Korean => {
@@ -194,32 +249,55 @@ impl ReaderFonts {
                         content.show(Str(&codes));
                     }
                 }
-                Lane::Other => self.show_others(content, segment.text, size),
+                Lane::Other => self.show_others(content, segment.text, size, base.into()),
             }
         }
     }
 
-    fn show_others(&self, content: &mut Content, text: &str, size: f32) {
+    pub(super) fn embedded_code(&self, style: FallbackStyle, character: char) -> Option<u16> {
+        self.bundled.get(&style)?.codes.get(&character).copied()
+    }
+
+    #[allow(
+        clippy::expect_used,
+        reason = "both the recorded character and bounded CID are proven at use"
+    )]
+    fn show_others(&self, content: &mut Content, text: &str, size: f32, style: FallbackStyle) {
+        #[derive(PartialEq, Eq)]
+        enum Resource<'a> {
+            Bundled(&'a [u8]),
+            Reader(usize),
+        }
         let mut font = None;
         let mut codes = Vec::new();
         for character in text.chars() {
-            let Some(position) = self.positions.get(&character) else {
-                continue;
+            let (resource, code) = if let Some(face) = self.bundled.get(&style)
+                && let Some(code) = face.codes.get(&character)
+            {
+                (Resource::Bundled(face.font.resource()), *code)
+            } else {
+                let position = self
+                    .positions
+                    .get(&(style, character))
+                    .expect("recorded reader character");
+
+                let code = u16::try_from(position % CODES_PER_FONT + 1).expect("two-byte CID");
+                (Resource::Reader(position / CODES_PER_FONT), code)
             };
-            let index = position / CODES_PER_FONT;
-            let Ok(code) = u16::try_from(position % CODES_PER_FONT + 1) else {
-                continue;
-            };
-            if font.is_some_and(|current| current != index) {
-                content.set_font(Name(&other_resource(font.unwrap_or(index))), size);
-                content.show(Str(&codes));
-                codes.clear();
+            if font.as_ref() != Some(&resource) {
+                if !codes.is_empty() {
+                    content.show(Str(&codes));
+                    codes.clear();
+                }
+                match resource {
+                    Resource::Bundled(name) => content.set_font(Name(name), size),
+                    Resource::Reader(index) => content.set_font(Name(&other_resource(index)), size),
+                };
+                font = Some(resource);
             }
-            font = Some(index);
             codes.extend(code.to_be_bytes());
         }
-        if let Some(index) = font {
-            content.set_font(Name(&other_resource(index)), size);
+        if !codes.is_empty() {
             content.show(Str(&codes));
         }
     }
@@ -250,7 +328,7 @@ fn write_font(
     encoding: &[u8],
     subtype: CidFontType,
     info: SystemInfo<'_>,
-    widths: &[u16],
+    widths: &[f32],
 ) {
     pdf.type0_font(ids.type0)
         .base_font(Name(base))
@@ -265,9 +343,7 @@ fn write_font(
         .font_descriptor(ids.descriptor)
         .default_width(f32::from(reader_text::FULL_WIDTH));
     if !widths.is_empty() {
-        cid_font
-            .widths()
-            .consecutive(1, widths.iter().map(|width| f32::from(*width)));
+        cid_font.widths().consecutive(1, widths.iter().copied());
     }
     cid_font.finish();
     pdf.font_descriptor(ids.descriptor)

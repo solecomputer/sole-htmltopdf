@@ -99,7 +99,7 @@ pub(crate) fn flow(
 
 fn asks_for_rounding(node: &BoxNode) -> bool {
     let own_colour =
-        matches!(node.surface, crate::contracts::Surface::Colour(_)) && node.surface_declared;
+        !matches!(node.surface, crate::contracts::Surface::Canvas) && node.surface_declared;
     let picture = matches!(
         node.content,
         crate::contracts::InlineContent::Replaced(_)
@@ -197,6 +197,21 @@ pub(super) fn begins_at(units: &FlowUnits, extent: &Extent, inside: &[BoxPaint])
         .fold(first, f32::min)
 }
 
+fn backdrop_paint(
+    surface: crate::contracts::Surface,
+    border: crate::contracts::BorderEdges,
+) -> Option<super::contracts::FillPaint> {
+    match surface {
+        crate::contracts::Surface::Canvas => None,
+        crate::contracts::Surface::Colour(colour) => {
+            Some(super::contracts::FillPaint::Solid(colour))
+        }
+        crate::contracts::Surface::Radial(image) => {
+            Some(super::contracts::FillPaint::Radial(image, border))
+        }
+    }
+}
+
 pub(super) fn record_border(
     border: crate::contracts::BorderEdges,
     surface: crate::contracts::Surface,
@@ -206,7 +221,7 @@ pub(super) fn record_border(
     extent: Extent,
     rounding: Option<&super::rounding::RoundingAsk>,
 ) -> Result<(), Error> {
-    let coloured = matches!(surface, crate::contracts::Surface::Colour(_));
+    let coloured = !matches!(surface, crate::contracts::Surface::Canvas);
     let anything = border.any() || paints || coloured;
     if !anything || own == OwnBorder::CallerRecords {
         return Ok(());
@@ -271,13 +286,13 @@ pub(super) fn record_border(
         },
     );
 
-    if let crate::contracts::Surface::Colour(colour) = surface {
+    if let Some(paint) = backdrop_paint(surface, border) {
         let fill = Backdrop::new(
             Length::try_new(box_top, "a backdrop's top")?,
             Length::try_new(extent.bottom, "a backdrop's bottom")?,
             Length::try_new(extent.left, "a backdrop's left")?,
             Length::try_new(extent.width, "a backdrop's width")?,
-            colour,
+            paint,
             members.clone(),
         )?;
         sink.decorations.push(BoxPaint::Fill(match round {
@@ -753,7 +768,23 @@ pub(super) fn place_children(
     pending: &mut Collapse,
     sink: &mut Sink<'_>,
 ) -> Result<(), Error> {
-    for child in children {
+    let mut stack = vec![children.into_iter()];
+    while let Some(siblings) = stack.last_mut() {
+        let Some(child) = siblings.next() else {
+            stack.pop();
+            continue;
+        };
+        if child.display == Display::Inline
+            && child.content == InlineContent::Empty
+            && !child.children.is_empty()
+        {
+            if let Some(anchor) = child.anchor {
+                inline.push(InlinePiece::Mark(anchor));
+            }
+            stack.push(child.children.into_iter());
+            continue;
+        }
+
         let breaks_pages = child.content == InlineContent::ForcedBreak
             || !matches!(
                 child.display,
@@ -764,11 +795,33 @@ pub(super) fn place_children(
         } else {
             Default::default()
         };
-        if before != crate::contracts::PageBreak::Auto {
+        let starts_block = matches!(
+            child.display,
+            Display::Block
+                | Display::Flex
+                | Display::Table
+                | Display::RowGroup
+                | Display::Row
+                | Display::Cell
+        ) && child.content != InlineContent::ForcedBreak;
+        if starts_block || before != crate::contracts::PageBreak::Auto {
+            let mut marks = Vec::new();
+            if starts_block {
+                while let Some(InlinePiece::Mark(anchor)) = inline.last() {
+                    marks.push(*anchor);
+                    inline.pop();
+                }
+            }
             emit_pieces(
                 inline, node_style, indent, left, available, cursor, pending, sink,
             )?;
-            sink.request_break(before, cursor, pending);
+            if before != crate::contracts::PageBreak::Auto {
+                sink.request_break(before, cursor, pending);
+            }
+            for anchor in marks.into_iter().rev() {
+                sink.units
+                    .mark_next(anchor, Length::try_new(left, "a wrapper's left edge")?);
+            }
         }
 
         match child.display {
@@ -783,9 +836,6 @@ pub(super) fn place_children(
             Display::InlineBlock => inline.push(InlinePiece::InlineBlock(Box::new(child))),
 
             Display::Table => {
-                emit_pieces(
-                    inline, node_style, indent, left, available, cursor, pending, sink,
-                )?;
                 place_table(child, left, available, cursor, pending, sink)?;
 
                 *indent = 0.0;
@@ -793,9 +843,6 @@ pub(super) fn place_children(
 
             Display::Column | Display::ColumnGroup => {}
             Display::Block | Display::Flex | Display::RowGroup | Display::Row | Display::Cell => {
-                emit_pieces(
-                    inline, node_style, indent, left, available, cursor, pending, sink,
-                )?;
                 place(
                     child,
                     crate::contracts::UsableWidth::span(left, available)?,

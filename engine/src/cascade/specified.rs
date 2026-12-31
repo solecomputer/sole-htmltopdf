@@ -201,15 +201,29 @@ pub(super) fn apply(
         Property::Background(value) => paint.background = Some(value),
         Property::BackgroundReset => {
             paint.background = None;
-            paint.image_refusal = None;
+            paint.image = None;
+            paint.unknown_image_geometry = false;
         }
-        Property::BackgroundImage(refusal) => paint.image_refusal = refusal,
+        Property::BackgroundImage(refusal) => paint.image = refusal.map(ImageLayer::Refused),
+        Property::RadialImage { image, shorthand } => {
+            if shorthand {
+                paint.background = None;
+                paint.unknown_image_geometry = false;
+            }
+
+            paint.image = Some(if paint.unknown_image_geometry {
+                ImageLayer::Refused("background (unresolved image geometry)".to_owned())
+            } else {
+                ImageLayer::Radial(image)
+            });
+        }
         Property::BackgroundShorthand(value) => {
-            paint.image_refusal = if let css::BackgroundValue::Unhonourable(what) = &value {
-                Some(what.clone())
+            paint.image = if let css::BackgroundValue::Unhonourable(what) = &value {
+                Some(ImageLayer::Refused(what.clone()))
             } else {
                 None
             };
+            paint.unknown_image_geometry = paint.image.is_some();
             paint.background = Some(value);
         }
         Property::Margin(edges) => style.set_margin_edges(edges),
@@ -460,6 +474,12 @@ impl Specified {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) enum ImageLayer {
+    Radial(crate::contracts::Radial),
+    Refused(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct SpecifiedPaint {
     pub(super) foreground: Option<css::SpecifiedColour>,
@@ -467,7 +487,9 @@ pub(super) struct SpecifiedPaint {
     pub(super) translucent_foreground: Option<(crate::contracts::Rgb, f32)>,
     pub(super) background: Option<css::BackgroundValue>,
 
-    image_refusal: Option<String>,
+    pub(super) image: Option<ImageLayer>,
+
+    unknown_image_geometry: bool,
     pub(super) lines: crate::contracts::DecorationLines,
 
     pub(super) decoration_colour: Option<css::SpecifiedColour>,
@@ -520,6 +542,20 @@ fn paired_background(
     }
 }
 
+impl Paint {
+    fn radial(image: crate::contracts::Radial, foreground: crate::contracts::Rgb) -> Self {
+        Paint {
+            colour: foreground,
+            surface: crate::contracts::Surface::Radial(image),
+            paints: true,
+            backdrop_lost: false,
+            ink_dropped: false,
+            highlight: None,
+            refusal: None,
+        }
+    }
+}
+
 impl SpecifiedPaint {
     pub(super) fn promote(
         self,
@@ -535,9 +571,7 @@ impl SpecifiedPaint {
                 colour: inherited_colour,
                 surface: crate::contracts::Surface::Canvas,
 
-                paints: inherited_paints
-                    || self.background.is_some()
-                    || self.image_refusal.is_some(),
+                paints: inherited_paints || self.background.is_some() || self.image.is_some(),
                 backdrop_lost: false,
                 ink_dropped: false,
                 highlight: None,
@@ -549,7 +583,14 @@ impl SpecifiedPaint {
             specified.resolve(inherited_colour)
         });
 
-        let surface = paired_background(self.background, self.image_refusal);
+        let refusal = match self.image {
+            Some(ImageLayer::Radial(image)) => {
+                return Paint::radial(image, foreground);
+            }
+            Some(ImageLayer::Refused(reason)) => Some(reason),
+            None => None,
+        };
+        let surface = paired_background(self.background, refusal);
         let background = surface.map(|value| match value {
             css::BackgroundValue::Translucent { .. } if inherited_lost => Backing::Unhonourable(
                 "background: a translucent colour over a background not painted".to_owned(),

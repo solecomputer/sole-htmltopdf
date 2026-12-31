@@ -100,6 +100,7 @@ pub(crate) struct PlacedRect {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PlacedFill {
+    pub(crate) radial: Option<PlacedRadial>,
     pub(crate) rect: PlacedRect,
     pub(crate) radii: Option<crate::contracts::UsedRadii>,
 }
@@ -183,4 +184,13 @@ impl PieceMap {
 pub struct PageBand {
     pub top: Length,
     pub height: Length,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PlacedRadial {
+    pub(crate) image: crate::contracts::Radial,
+    pub(crate) x: Length,
+    pub(crate) y: Length,
+    pub(crate) width: Length,
+    pub(crate) height: Length,
 }

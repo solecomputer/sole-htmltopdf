@@ -196,7 +196,7 @@ pub(crate) struct Backdrop {
     height: Length,
     left: Length,
     width: Length,
-    colour: crate::contracts::Rgb,
+    paint: FillPaint,
 
     members: Vec<usize>,
 
@@ -259,7 +259,7 @@ impl Backdrop {
         bottom: Length,
         left: Length,
         width: Length,
-        colour: crate::contracts::Rgb,
+        paint: FillPaint,
         members: Vec<usize>,
     ) -> Result<Self, Error> {
         if members.is_empty() {
@@ -271,7 +271,7 @@ impl Backdrop {
             height,
             left,
             width,
-            colour,
+            paint,
             members,
             rounded: None,
         })
@@ -293,8 +293,8 @@ impl Backdrop {
         self.width
     }
 
-    pub(crate) fn colour(&self) -> crate::contracts::Rgb {
-        self.colour
+    pub(crate) fn paint(&self) -> FillPaint {
+        self.paint
     }
 
     pub(crate) fn members(&self) -> &[usize] {
@@ -311,12 +311,18 @@ impl Backdrop {
             height: self.height,
             left: self.left,
             width: self.width,
-            colour: self.colour,
+            paint: self.paint,
             members: members.to_vec(),
 
             rounded: None,
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum FillPaint {
+    Solid(crate::contracts::Rgb),
+    Radial(crate::contracts::Radial, crate::contracts::BorderEdges),
 }
 
 #[derive(Debug, Clone, PartialEq)]

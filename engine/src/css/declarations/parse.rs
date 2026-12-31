@@ -803,12 +803,55 @@ fn unhonourable(parser: &mut cssparser::Parser<'_, '_>, what: &str) -> Outcome {
     )))
 }
 
+fn radial(parser: &mut cssparser::Parser<'_, '_>) -> Result<crate::contracts::Radial, ()> {
+    use crate::contracts::{Radial, RadialShape};
+    parser
+        .expect_function_matching("radial-gradient")
+        .map_err(|_| ())?;
+    let image = parser
+        .parse_nested_block(|p| {
+            let shape = if p.try_parse(|p| p.expect_ident_matching("circle")).is_ok() {
+                p.expect_comma()?;
+                RadialShape::Circle
+            } else {
+                if p.try_parse(|p| p.expect_ident_matching("ellipse")).is_ok() {
+                    p.expect_comma()?;
+                }
+                RadialShape::Ellipse
+            };
+            let stop = |input: &mut cssparser::Parser<'_, '_>| match border::colour(
+                input,
+                BACKGROUND_NAMING,
+            ) {
+                border::Colour::Used(border::SpecifiedColour::Explicit(colour)) => Some(colour),
+                border::Colour::Used(border::SpecifiedColour::CurrentColor)
+                | border::Colour::Refused(_)
+                | border::Colour::Malformed => None,
+            };
+            let start = stop(p).ok_or_else(|| p.new_custom_error(()))?;
+            p.expect_comma()?;
+            let end = stop(p).ok_or_else(|| p.new_custom_error(()))?;
+            Ok(Radial { shape, start, end })
+        })
+        .map_err(|_: cssparser::ParseError<'_, ()>| ())?;
+    if !super::super::colour_function::nothing_but_important_left(parser) {
+        return Err(());
+    }
+    Ok(image)
+}
+
 fn background(
     name: &str,
     parser: &mut cssparser::Parser<'_, '_>,
     rules: crate::contracts::BoxWidthRules,
 ) -> Outcome {
     if rules == crate::contracts::BoxWidthRules::Admitted && name != "background-color" {
+        if let Ok(image) = parser.try_parse(radial) {
+            return Outcome::Value(Property::RadialImage {
+                image,
+                shorthand: name == "background",
+            });
+        }
         let reset = parser
             .try_parse(|p| {
                 let word = p.expect_ident().map_err(|_| ())?;

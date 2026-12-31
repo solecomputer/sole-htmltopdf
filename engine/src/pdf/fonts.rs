@@ -1,5 +1,5 @@
 use super::reader::ReaderFonts;
-use crate::contracts::{DisplayItem, DisplayList};
+use crate::contracts::{DisplayItem, DisplayList, FallbackStyle};
 use crate::metrics::Face;
 use pdf_writer::Finish;
 use pdf_writer::types::{CidFontType, FontFlags, SystemInfo, UnicodeCmap};
@@ -23,6 +23,22 @@ pub(crate) enum EmbeddedNames {
     Compound { next: usize },
 }
 
+#[derive(Clone, Copy)]
+enum FontSlot {
+    Authored(usize),
+    Bundled(FallbackStyle),
+}
+
+#[must_use]
+fn fallback_labels(style: FallbackStyle) -> (&'static str, &'static str, &'static str) {
+    match style {
+        FallbackStyle::Regular => ("Fallback", "SOLEFB", "LiberationSans"),
+        FallbackStyle::Bold => ("FallbackBold", "SOLEBD", "LiberationSans-Bold"),
+        FallbackStyle::Italic => ("FallbackItalic", "SOLEIT", "LiberationSans-Italic"),
+        FallbackStyle::BoldItalic => ("FallbackBoldItalic", "SOLEBI", "LiberationSans-BoldItalic"),
+    }
+}
+
 struct EmbeddedLabels {
     base_name: Vec<u8>,
     cmap_name: CmapName,
@@ -31,14 +47,14 @@ struct EmbeddedLabels {
 #[derive(Debug)]
 enum CmapName {
     Singleton(Vec<u8>),
-    Compound(Vec<u8>),
+    Shared(Vec<u8>),
 }
 
 impl CmapName {
     #[must_use]
     fn program(&self) -> &[u8] {
         match self {
-            Self::Singleton(name) | Self::Compound(name) => name,
+            Self::Singleton(name) | Self::Shared(name) => name,
         }
     }
 
@@ -46,29 +62,42 @@ impl CmapName {
     fn dictionary<'a>(&'a self, resource: &'a [u8]) -> &'a [u8] {
         match self {
             Self::Singleton(_) => resource,
-            Self::Compound(name) => name,
+            Self::Shared(name) => name,
         }
     }
 }
 
 impl EmbeddedNames {
     #[must_use]
-    fn current(&self, position: usize, is_subset: bool) -> Option<EmbeddedLabels> {
-        match self {
-            Self::Singleton => Some(EmbeddedLabels {
+    fn current(&self, slot: FontSlot, is_subset: bool) -> Option<EmbeddedLabels> {
+        match (self, slot) {
+            (Self::Singleton, FontSlot::Bundled(style)) => {
+                let (resource, tag, full) = fallback_labels(style);
+                Some(EmbeddedLabels {
+                    base_name: if is_subset {
+                        format!("{tag}+Sole{resource}").into_bytes()
+                    } else {
+                        full.as_bytes().to_vec()
+                    },
+                    cmap_name: CmapName::Shared(format!("Sole{resource}Unicode").into_bytes()),
+                })
+            }
+            (Self::Singleton, FontSlot::Authored(position)) => Some(EmbeddedLabels {
                 base_name: format!("E27Subset{position}").into_bytes(),
                 cmap_name: CmapName::Singleton(format!("E27Unicode{position}").into_bytes()),
             }),
-            Self::Compound { next } => {
+            (Self::Compound { next }, FontSlot::Authored(_) | FontSlot::Bundled(_)) => {
                 let tag = subset_tag(*next)?;
                 Some(EmbeddedLabels {
                     base_name: if is_subset {
                         format!("{tag}+SoleFont{next}")
+                    } else if let FontSlot::Bundled(style) = slot {
+                        fallback_labels(style).2.to_owned()
                     } else {
                         format!("SoleWholeFont{next}")
                     }
                     .into_bytes(),
-                    cmap_name: CmapName::Compound(format!("SoleUnicode{next}").into_bytes()),
+                    cmap_name: CmapName::Shared(format!("SoleUnicode{next}").into_bytes()),
                 })
             }
         }
@@ -99,8 +128,8 @@ fn subset_tag(mut ordinal: usize) -> Option<String> {
     String::from_utf8(tag.to_vec()).ok()
 }
 
-pub(crate) struct EmbeddedData {
-    face: crate::font::FontId,
+pub(crate) struct EmbeddedData<F = crate::font::FontId> {
+    face: F,
     resource: Vec<u8>,
     base_name: Vec<u8>,
     bytes: Vec<u8>,
@@ -110,12 +139,13 @@ pub(crate) struct EmbeddedData {
     cmap_name: CmapName,
     cids: BTreeMap<CidKey, u16>,
     bbox: [f32; 4],
+    italic_angle: f32,
     ascent: f32,
     descent: f32,
 }
 
-pub(crate) struct EmbeddedFont {
-    data: EmbeddedData,
+pub(crate) struct EmbeddedFont<F = crate::font::FontId> {
+    data: EmbeddedData<F>,
     type0: Ref,
     cid_font: Ref,
     descriptor: Ref,
@@ -126,12 +156,12 @@ pub(crate) struct EmbeddedFont {
 
 impl EmbeddedData {}
 
-impl EmbeddedFont {
+impl<F: Copy> EmbeddedFont<F> {
     pub(crate) fn resource(&self) -> &[u8] {
         &self.data.resource
     }
 
-    pub(crate) fn face(&self) -> crate::font::FontId {
+    pub(crate) fn face(&self) -> F {
         self.data.face
     }
 
@@ -181,6 +211,18 @@ impl FontObjects {
     }
 }
 
+fn allocate_embedded<F>(data: EmbeddedData<F>, alloc: &mut Ref) -> EmbeddedFont<F> {
+    EmbeddedFont {
+        data,
+        type0: alloc.bump(),
+        cid_font: alloc.bump(),
+        descriptor: alloc.bump(),
+        font_file: alloc.bump(),
+        gid_map: alloc.bump(),
+        cmap: alloc.bump(),
+    }
+}
+
 pub(crate) fn allocate_fonts(
     list: &DisplayList,
     fonts: &crate::font::FontTable,
@@ -196,29 +238,24 @@ pub(crate) fn allocate_fonts(
         prepare_embedded_fonts_bounded(list, fonts, subsets, MAX_SUBSET_BYTES_PER_FACE, names);
     let embedded = embedded_data
         .into_iter()
-        .map(|data| EmbeddedFont {
-            data,
-            type0: alloc.bump(),
-            cid_font: alloc.bump(),
-            descriptor: alloc.bump(),
-            font_file: alloc.bump(),
-            gid_map: alloc.bump(),
-            cmap: alloc.bump(),
-        })
+        .map(|data| allocate_embedded(data, alloc))
         .collect::<Vec<EmbeddedFont>>();
     let mut reader = ReaderFonts::default();
     for item in list.pages.iter().flat_map(|page| &page.items) {
         if let DisplayItem::Text {
-            text, positioned, ..
+            text,
+            positioned,
+            face,
+            ..
         } = item
             && !positioned
                 .as_ref()
                 .is_some_and(|run| embedded.iter().any(|font| font.data.face == run.face))
         {
-            reader.record(text);
+            reader.record(text, (*face).into());
         }
     }
-    reader.allocate(alloc);
+    reader.allocate(alloc, names, subsets);
     FontObjects {
         base,
         embedded,
@@ -303,88 +340,160 @@ pub(crate) fn prepare_embedded_fonts_bounded(
             refused = refused.saturating_add(1);
             continue;
         };
-        let Ok(font) = harfrust::FontRef::new(&entry.bytes) else {
-            refused = refused.saturating_add(1);
-            continue;
-        };
-        let Ok(head) = font.head() else {
-            refused = refused.saturating_add(1);
-            continue;
-        };
-        let Ok(hmtx) = font.hmtx() else {
-            refused = refused.saturating_add(1);
-            continue;
-        };
-        if keys.len() >= usize::from(u16::MAX) {
-            refused = refused.saturating_add(1);
-            continue;
-        }
-        let mut remapper = subsetter::GlyphRemapper::new();
-        for key in &keys {
-            remapper.remap(key.glyph);
-        }
-        let subset = crate::font::subset(&entry.bytes, &remapper)
-            .filter(|subset| subset.len() < entry.bytes.len());
-        let is_subset = subset.is_some();
-        let bytes = subset.unwrap_or_else(|| entry.bytes.to_vec());
-        if bytes.len() > max_face_bytes || bytes.len() > subsets.remaining() {
-            refused = refused.saturating_add(1);
-            continue;
-        }
-        let Some(labels) = names.current(position, is_subset) else {
-            refused = refused.saturating_add(1);
-            continue;
-        };
-        subsets.debit(bytes.len());
-
-        let mut cids = BTreeMap::new();
-        let mut cid_to_gid = vec![0_u8, 0_u8];
-        let mut widths = vec![0.0_f32];
-        let upem = f32::from(entry.units_per_em);
-        let info = SystemInfo {
-            registry: Str(b"Adobe"),
-            ordering: Str(b"Identity"),
-            supplement: 0,
-        };
-        let mut cmap = UnicodeCmap::new(Name(labels.cmap_name.program()), info);
-        for (index, key) in keys.into_iter().enumerate() {
-            let Ok(cid) = u16::try_from(index.saturating_add(1)) else {
-                continue;
-            };
-            let Some(emitted_gid) = emitted_gid(is_subset, &remapper, key.glyph) else {
-                continue;
-            };
-            cid_to_gid.extend_from_slice(&emitted_gid.to_be_bytes());
-            let advance = hmtx
-                .advance(read_fonts::types::GlyphId::new(u32::from(key.glyph)))
-                .map_or(0.0, |width| f32::from(width) * 1_000.0 / upem);
-            widths.push(advance);
-            cmap.pair_with_multiple(cid, key.extraction.chars());
-            cids.insert(key, cid);
-        }
-        let scale = 1_000.0 / upem;
-        prepared.push(EmbeddedData {
+        let data = prepare_face(
             face,
-            resource: format!("EF{position}").into_bytes(),
-            base_name: labels.base_name,
-            bytes,
-            cid_to_gid,
-            widths,
-            cmap: cmap.finish().to_vec(),
-            cmap_name: labels.cmap_name,
-            cids,
-            bbox: [
-                f32::from(head.x_min()) * scale,
-                f32::from(head.y_min()) * scale,
-                f32::from(head.x_max()) * scale,
-                f32::from(head.y_max()) * scale,
-            ],
-            ascent: f32::from(entry.ascent) * scale,
-            descent: f32::from(entry.descent) * scale,
-        });
-        names.advance();
+            &entry.bytes,
+            (entry.ascent, entry.descent),
+            keys,
+            FontSlot::Authored(position),
+            max_face_bytes.min(subsets.remaining()),
+            names,
+        );
+        if let Some(data) = data {
+            subsets.debit(data.bytes.len());
+            names.advance();
+            prepared.push(data);
+        } else {
+            refused = refused.saturating_add(1);
+        }
     }
     (prepared, refused)
+}
+
+pub(super) fn bundled(
+    style: FallbackStyle,
+    characters: &[char],
+    names: &EmbeddedNames,
+    remaining: usize,
+) -> Option<EmbeddedData<()>> {
+    if remaining == 0 {
+        return None;
+    }
+    let keys: Vec<_> = characters
+        .iter()
+        .filter_map(|&character| {
+            let (glyph, _) = crate::reader_text::fallback_glyph(style, character)?;
+            Some(CidKey {
+                glyph,
+                extraction: character.to_string(),
+            })
+        })
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    let source = crate::reader_text::fallback_source(style);
+    let hhea = harfrust::FontRef::new(source).ok()?.hhea().ok()?;
+    prepare_face(
+        (),
+        source,
+        (hhea.ascender().to_i16(), hhea.descender().to_i16()),
+        keys,
+        FontSlot::Bundled(style),
+        remaining.min(MAX_SUBSET_BYTES_PER_FACE),
+        names,
+    )
+}
+
+impl EmbeddedData<()> {
+    pub(super) fn install(
+        self,
+        alloc: &mut Ref,
+        names: &mut EmbeddedNames,
+        subsets: &mut crate::contracts::Allowance<crate::contracts::SubsetBytes>,
+    ) -> EmbeddedFont<()> {
+        subsets.debit(self.bytes.len());
+        names.advance();
+        allocate_embedded(self, alloc)
+    }
+
+    pub(super) fn codes(&self) -> BTreeMap<char, u16> {
+        self.cids
+            .iter()
+            .filter_map(|(key, cid)| Some((key.extraction.chars().next()?, *cid)))
+            .collect()
+    }
+}
+
+fn prepare_face<F>(
+    face: F,
+    source: &[u8],
+    (ascent, descent): (i16, i16),
+    keys: Vec<CidKey>,
+    slot: FontSlot,
+    max_face_bytes: usize,
+    names: &EmbeddedNames,
+) -> Option<EmbeddedData<F>> {
+    let font = harfrust::FontRef::new(source).ok()?;
+    let head = font.head().ok()?;
+    let hmtx = font.hmtx().ok()?;
+    if keys.len() >= usize::from(u16::MAX) {
+        return None;
+    }
+    let mut remapper = subsetter::GlyphRemapper::new();
+    for key in &keys {
+        remapper.remap(key.glyph);
+    }
+    let subset =
+        crate::font::subset(source, &remapper).filter(|subset| subset.len() < source.len());
+    let is_subset = subset.is_some();
+    let bytes = subset.unwrap_or_else(|| source.to_vec());
+    if bytes.len() > max_face_bytes {
+        return None;
+    }
+    let labels = names.current(slot, is_subset)?;
+
+    let mut cids = BTreeMap::new();
+    let mut cid_to_gid = vec![0_u8, 0_u8];
+    let mut widths = vec![0.0_f32];
+
+    let upem = f32::from(head.units_per_em());
+    let info = SystemInfo {
+        registry: Str(b"Adobe"),
+        ordering: Str(b"Identity"),
+        supplement: 0,
+    };
+    let mut cmap = UnicodeCmap::new(Name(labels.cmap_name.program()), info);
+    for (index, key) in keys.into_iter().enumerate() {
+        let Ok(cid) = u16::try_from(index.saturating_add(1)) else {
+            return None;
+        };
+        let emitted_gid = emitted_gid(is_subset, &remapper, key.glyph)?;
+        cid_to_gid.extend_from_slice(&emitted_gid.to_be_bytes());
+        let advance = hmtx
+            .advance(read_fonts::types::GlyphId::new(u32::from(key.glyph)))
+            .map_or(0.0, |width| f32::from(width) * 1_000.0 / upem);
+        widths.push(advance);
+        cmap.pair_with_multiple(cid, key.extraction.chars());
+        cids.insert(key, cid);
+    }
+    let scale = 1_000.0 / upem;
+    Some(EmbeddedData {
+        face,
+        resource: match slot {
+            FontSlot::Authored(position) => format!("EF{position}").into_bytes(),
+            FontSlot::Bundled(style) => fallback_labels(style).0.as_bytes().to_vec(),
+        },
+        italic_angle: match slot {
+            FontSlot::Authored(_) => 0.0,
+            FontSlot::Bundled(_) => font.post().ok()?.italic_angle().to_f32(),
+        },
+        base_name: labels.base_name,
+        bytes,
+        cid_to_gid,
+        widths,
+        cmap: cmap.finish().to_vec(),
+        cmap_name: labels.cmap_name,
+        cids,
+        bbox: [
+            f32::from(head.x_min()) * scale,
+            f32::from(head.y_min()) * scale,
+            f32::from(head.x_max()) * scale,
+            f32::from(head.y_max()) * scale,
+        ],
+        ascent: f32::from(ascent) * scale,
+        descent: f32::from(descent) * scale,
+    })
 }
 
 fn faces_used(list: &DisplayList) -> Vec<Face> {
@@ -410,7 +519,7 @@ pub(crate) fn write_fonts(pdf: &mut Pdf, font_ids: &[(Face, Ref)]) {
     }
 }
 
-pub(crate) fn write_embedded_fonts(pdf: &mut Pdf, fonts: &[EmbeddedFont]) {
+pub(crate) fn write_embedded_fonts<F>(pdf: &mut Pdf, fonts: &[EmbeddedFont<F>]) {
     let info = SystemInfo {
         registry: Str(b"Adobe"),
         ordering: Str(b"Identity"),
@@ -438,14 +547,18 @@ pub(crate) fn write_embedded_fonts(pdf: &mut Pdf, fonts: &[EmbeddedFont]) {
 
         pdf.font_descriptor(font.descriptor)
             .name(base_name)
-            .flags(FontFlags::NON_SYMBOLIC)
+            .flags(if font.data.italic_angle == 0.0 {
+                FontFlags::NON_SYMBOLIC
+            } else {
+                FontFlags::NON_SYMBOLIC | FontFlags::ITALIC
+            })
             .bbox(Rect::new(
                 font.data.bbox[0],
                 font.data.bbox[1],
                 font.data.bbox[2],
                 font.data.bbox[3],
             ))
-            .italic_angle(0.0)
+            .italic_angle(font.data.italic_angle)
             .ascent(font.data.ascent)
             .descent(font.data.descent)
             .cap_height(font.data.ascent)

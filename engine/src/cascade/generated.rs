@@ -94,22 +94,7 @@ impl Walk<'_> {
         }
         let text = self.text_of(origin, parts, &origin_style.quotes);
         if text.is_empty() {
-            if declarations.iter().any(|declared| {
-                matches!(
-                    &declared.property,
-                    Property::Background(_)
-                        | Property::BackgroundShorthand(_)
-                        | Property::BackgroundImage(Some(_))
-                        | Property::Border(_)
-                        | Property::Width(_)
-                        | Property::Height(_)
-                )
-            }) || defers(&declarations, |name| {
-                name.starts_with("background")
-                    || name.starts_with("border")
-                    || name == "width"
-                    || name == "height"
-            }) {
+            if requests_box(&declarations) {
                 self.diagnostics
                     .translated
                     .record("content: an empty generated box is not drawn");
@@ -192,4 +177,24 @@ impl Walk<'_> {
             style.display = Display::Inline;
         }
     }
+}
+
+fn requests_box(declarations: &[&super::Declared]) -> bool {
+    declarations.iter().any(|declared| {
+        matches!(
+            &declared.property,
+            Property::Background(_)
+                | Property::RadialImage { .. }
+                | Property::BackgroundShorthand(_)
+                | Property::BackgroundImage(Some(_))
+                | Property::Border(_)
+                | Property::Width(_)
+                | Property::Height(_)
+        )
+    }) || defers(declarations, |name| {
+        name.starts_with("background")
+            || name.starts_with("border")
+            || name == "width"
+            || name == "height"
+    })
 }

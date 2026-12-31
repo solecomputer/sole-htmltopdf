@@ -372,7 +372,7 @@ pub enum Warning {
     #[error(
         "{count} character(s) have no font in this PDF (first was {first:?}); \
          they are written as themselves for the reader's fonts to show, and \
-         some readers may not show them; supply a font with @font-face to fix \
+         some readers may not show them or preserve bold and italic; supply a font with @font-face to fix \
          how they look"
     )]
     UnrepresentableCharacters { count: usize, first: char },

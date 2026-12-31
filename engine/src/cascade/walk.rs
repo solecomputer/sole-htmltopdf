@@ -1,8 +1,15 @@
+use super::specified::ImageLayer;
 use super::{
     CascadePolicy, ComputedStyle, Diagnostics, NON_RENDERED, Node, NodeKind, SpacingEdges,
     SpecifiedDisplay, SpecifiedEdges, SpecifiedPaint, StyledNode, UNIMPLEMENTED_ATTRIBUTES, apply,
     css, hints, ordered_declarations, undrawn_meaning,
 };
+
+#[derive(Clone, Copy)]
+struct FlowParent {
+    display: crate::contracts::Display,
+    columns: bool,
+}
 
 pub(super) struct Walk<'a> {
     pub(super) rules: &'a [css::Rule],
@@ -14,6 +21,7 @@ pub(super) struct Walk<'a> {
     fragment_sources: &'a mut crate::fragments::FragmentSources,
 
     inside_svg: bool,
+    inline_flow: Option<FlowParent>,
 
     pub(super) pending: Option<(std::rc::Rc<Node>, crate::selector::PseudoElement)>,
 
@@ -47,6 +55,7 @@ impl<'a> Walk<'a> {
             fragment_table,
             fragment_sources,
             inside_svg: false,
+            inline_flow: None,
             pending: None,
             generated_bytes: 0,
             in_generated: false,
@@ -245,11 +254,44 @@ impl<'a> Walk<'a> {
             (paint.decoration_colour, paint.decoration_thickness);
         let decoration_style = paint.decoration_style;
         let declared_align = paint.declared_align;
+        let flow = self.inline_flow.unwrap_or(FlowParent {
+            display: inherited.display,
+            columns: inherited.column_count.is_some() || inherited.column_width.is_some(),
+        });
 
-        let declared_surface = matches!(
-            paint.background,
-            Some(css::BackgroundValue::Colour(_) | css::BackgroundValue::Translucent { .. })
-        );
+        if matches!(paint.image, Some(ImageLayer::Radial(_)))
+            && (style.display != crate::contracts::Display::Block
+                || self.in_band()
+                || matches!(node.tag(), Some("html" | "body" | "img" | "svg"))
+                || style.opacity != crate::contracts::Opacity::ONE
+                || !inherited.fade.is_identity()
+                || paint.translucent_foreground.is_some()
+                || style.column_count.is_some()
+                || style.column_width.is_some()
+                || flow.columns
+                || flow.display != crate::contracts::Display::Block)
+        {
+            paint.image = Some(ImageLayer::Refused(
+                "radial-gradient outside an opaque ordinary block".into(),
+            ));
+        }
+        if matches!(inherited.surface, crate::contracts::Surface::Radial(_))
+            && (paint.translucent_foreground.is_some()
+                || matches!(
+                    paint.background,
+                    Some(css::BackgroundValue::Translucent { .. })
+                )
+                || style.opacity != crate::contracts::Opacity::ONE)
+        {
+            self.diagnostics
+                .translated
+                .record("transparency over radial-gradient uses its outer colour");
+        }
+        let declared_surface = matches!(paint.image, Some(ImageLayer::Radial(_)))
+            || matches!(
+                paint.background,
+                Some(css::BackgroundValue::Colour(_) | css::BackgroundValue::Translucent { .. })
+            );
         let painted = paint.promote(
             inherited.surface,
             inherited.colour,
@@ -510,9 +552,9 @@ impl<'a> Walk<'a> {
         }
 
         let is_picture = image.is_some() || graphic.is_some();
-        self.admit_block_heights(&mut style, is_picture, node.tag(), inherited.display);
-        self.admit_box_widths(&mut style, inherited.display, is_picture);
-        self.admit_margins(&mut style, inherited.display, is_picture);
+        self.admit_block_heights(&mut style, is_picture, node.tag(), flow.display);
+        self.admit_box_widths(&mut style, flow.display, is_picture);
+        self.admit_margins(&mut style, flow.display, is_picture);
 
         if !self.in_generated {
             self.apply_counters(&style.counters);
@@ -523,7 +565,14 @@ impl<'a> Walk<'a> {
             let outer = self.inside_svg;
             self.inside_svg = outer || node.tag() == Some("svg");
             let basis = super::contents::basis(&style, inherited, display_state);
+
+            let previous = self.inline_flow;
+            self.inline_flow = (style.display == crate::contracts::Display::Inline
+                && !is_picture
+                && node.tag() != Some("br"))
+            .then_some(flow);
             let children = self.style_children(node, &basis, link.as_ref());
+            self.inline_flow = previous;
             self.inside_svg = outer;
             children
         };
@@ -654,6 +703,7 @@ impl<'a> Walk<'a> {
                 };
                 Surface::Colour(fade.ink(colour))
             }
+            Surface::Radial(_) => style.surface,
             Surface::Colour(_) | Surface::Canvas => inherited.drawn_surface,
         };
         step

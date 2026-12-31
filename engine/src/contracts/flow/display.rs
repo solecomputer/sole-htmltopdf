@@ -3,6 +3,13 @@ use crate::contracts::{FontSize, Length, PageSize, Rgb};
 #[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub enum DisplayItem {
+    RadialFill {
+        outline: RoundedOutline,
+        centre: (Length, Length),
+        radii: (Length, Length),
+        start: Rgb,
+        end: Rgb,
+    },
     Text {
         text: String,
         x: Length,

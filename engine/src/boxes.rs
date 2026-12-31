@@ -79,7 +79,7 @@ impl Unfound {
 fn canvas_of(root: &crate::contracts::StyledNode) -> Option<crate::contracts::Rgb> {
     fn surface(node: &crate::contracts::StyledNode) -> Option<crate::contracts::Rgb> {
         match node.style.surface {
-            crate::contracts::Surface::Canvas => None,
+            crate::contracts::Surface::Canvas | crate::contracts::Surface::Radial(_) => None,
             crate::contracts::Surface::Colour(colour) => Some(colour),
         }
     }
@@ -293,7 +293,15 @@ fn build_node(
         picture_style,
         border_radius: node.style.border_radius,
         table: node.style.table,
-        surface: node.style.surface,
+
+        surface: match node.style.surface {
+            crate::contracts::Surface::Radial(_) if !node.style.surface_declared => {
+                crate::contracts::Surface::Canvas
+            }
+            surface @ (crate::contracts::Surface::Colour(_)
+            | crate::contracts::Surface::Canvas
+            | crate::contracts::Surface::Radial(_)) => surface,
+        },
         surface_declared: node.style.surface_declared,
         paints: node.style.paints,
         marker: None,

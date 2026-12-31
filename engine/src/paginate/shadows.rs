@@ -152,6 +152,7 @@ fn place(
             radii.and_then(|radii| radii.grown(grow))
         };
         Ok(Some(PlacedFill {
+            radial: None,
             rect: PlacedRect {
                 x: Length::try_new(x, "a shadow's x")?,
                 y: Length::try_new(y0 - window.top + window.frame_top, "a shadow's y")?,
@@ -164,6 +165,7 @@ fn place(
     };
 
     let hole = PlacedFill {
+        radial: None,
         rect: PlacedRect {
             x: Length::try_new(left, "a shadow hole's x")?,
             y: Length::try_new(

@@ -1,6 +1,6 @@
 use super::contracts::{Origin, Parsed, Rule, Sheet, SheetSyntax, StylesheetContext};
 use super::declarations::parse_declarations_in;
-use super::scan::{find_raw_delimiter, matching_brace, matching_raw_brace, without_comments};
+use super::scan::{matching_brace, without_comments};
 use cssparser::{Parser, ParserInput, Token};
 use std::borrow::Cow;
 
@@ -27,10 +27,11 @@ pub(crate) fn parse_sheet(source: &str, context: &StylesheetContext) -> Sheet {
     }];
 
     while let Some(frame) = stack.last_mut() {
-        let chunk = if origin == Origin::User {
-            user_chunk(frame.rest)
-        } else {
-            retained_chunk(frame.rest, syntax)
+        let chunk = match syntax {
+            SheetSyntax::RetainedTypeOnly => retained_chunk(frame.rest),
+            SheetSyntax::OriginalTypeOnly => user_chunk(frame.rest),
+            SheetSyntax::OriginalResolution if origin == Origin::User => user_chunk(frame.rest),
+            SheetSyntax::OriginalResolution => modern_chunk(frame.rest),
         };
         let (raw_prelude, block, rest) = match chunk {
             Chunk::Statement { prelude, rest } => {
@@ -42,8 +43,7 @@ pub(crate) fn parse_sheet(source: &str, context: &StylesheetContext) -> Sheet {
             }
             Chunk::Trailing(trailing) => {
                 let cleaned = without_comments(trailing);
-                if origin == Origin::User && frame.admitted && cleaned.trim_start().starts_with('@')
-                {
+                if frame.admitted && cleaned.trim_start().starts_with('@') {
                     sheet.refused_selectors.record(trailing.trim());
                 }
                 stack.pop();
@@ -202,6 +202,70 @@ enum Chunk<'a> {
 }
 
 #[must_use]
+fn modern_chunk(source: &str) -> Chunk<'_> {
+    let mut rest = source;
+    let mut at_rule = None;
+    let mut nesting = 0_usize;
+    let mut body_start = None;
+    while !rest.is_empty() {
+        let start = source.len() - rest.len();
+        let mut input = ParserInput::new(rest);
+        let mut parser = Parser::new(&mut input);
+        let Ok(token) = parser.next_including_whitespace_and_comments() else {
+            return Chunk::Unterminated;
+        };
+        let open = matches!(token, Token::CurlyBracketBlock);
+        let close = matches!(token, Token::CloseCurlyBracket);
+        if at_rule.is_none() && !matches!(token, Token::WhiteSpace(_) | Token::Comment(_)) {
+            at_rule = Some(matches!(token, Token::AtKeyword(_) | Token::Delim('@')));
+        }
+
+        let statement =
+            body_start.is_none() && at_rule == Some(true) && matches!(token, Token::Semicolon);
+        let consumed = parser.position().byte_index();
+        let Some(next) = rest.get(consumed..).filter(|_| consumed != 0) else {
+            return Chunk::Unterminated;
+        };
+        rest = next;
+        if statement {
+            let Some(prelude) = source.get(..start) else {
+                return Chunk::Unterminated;
+            };
+            return Chunk::Statement {
+                prelude: Cow::Borrowed(prelude),
+                rest,
+            };
+        }
+        if let Some((prelude, body)) = body_start {
+            if open {
+                nesting += 1;
+            } else if close && nesting == 0 {
+                let Some(body) = source.get(body..start) else {
+                    return Chunk::Unterminated;
+                };
+                return Chunk::Block {
+                    prelude,
+                    body,
+                    rest,
+                };
+            } else if close {
+                nesting -= 1;
+            }
+        } else if open {
+            let Some(prelude) = source.get(..start) else {
+                return Chunk::Unterminated;
+            };
+            body_start = Some((prelude, source.len() - rest.len()));
+        }
+    }
+    if body_start.is_some() {
+        Chunk::Unterminated
+    } else {
+        Chunk::Trailing(source)
+    }
+}
+
+#[must_use]
 fn user_chunk(source: &str) -> Chunk<'_> {
     let mut input = ParserInput::new(source);
     let mut parser = Parser::new(&mut input);
@@ -259,24 +323,18 @@ fn user_chunk(source: &str) -> Chunk<'_> {
 }
 
 #[must_use]
-fn retained_chunk(source: &str, syntax: SheetSyntax) -> Chunk<'_> {
-    let open = match syntax {
-        SheetSyntax::RetainedTypeOnly => source.find('{'),
-        SheetSyntax::OriginalTypeOnly | SheetSyntax::OriginalResolution => {
-            find_raw_delimiter(source, '{')
-        }
-    };
-    let Some(open) = open else {
+fn retained_chunk(source: &str) -> Chunk<'_> {
+    let Some(open) = source.find('{') else {
         return Chunk::Trailing("");
     };
     let (prelude, tail) = source.split_at(open);
-    if let Some((statement, rest)) = statement_before_block(prelude, source, syntax) {
+    if let Some((statement, rest)) = statement_before_block(prelude, source) {
         return Chunk::Statement {
             prelude: Cow::Owned(statement),
             rest,
         };
     }
-    let Some(close) = block_end(tail, syntax) else {
+    let Some(close) = matching_brace(tail) else {
         return Chunk::Unterminated;
     };
     let (Some(body), Some(rest)) = (tail.get(1..close), tail.get(close + 1..)) else {
@@ -290,27 +348,8 @@ fn retained_chunk(source: &str, syntax: SheetSyntax) -> Chunk<'_> {
 }
 
 #[must_use]
-fn block_end(source: &str, syntax: SheetSyntax) -> Option<usize> {
-    match syntax {
-        SheetSyntax::RetainedTypeOnly => matching_brace(source),
-        SheetSyntax::OriginalTypeOnly | SheetSyntax::OriginalResolution => {
-            matching_raw_brace(source)
-        }
-    }
-}
-
-#[must_use]
-fn statement_before_block<'a>(
-    prelude: &str,
-    source: &'a str,
-    syntax: SheetSyntax,
-) -> Option<(String, &'a str)> {
-    let semicolon = match syntax {
-        SheetSyntax::RetainedTypeOnly => prelude.find(';'),
-        SheetSyntax::OriginalTypeOnly | SheetSyntax::OriginalResolution => {
-            find_raw_delimiter(prelude, ';')
-        }
-    }?;
+fn statement_before_block<'a>(prelude: &str, source: &'a str) -> Option<(String, &'a str)> {
+    let semicolon = prelude.find(';')?;
     let (statement, _) = prelude.split_at(semicolon);
     let statement = without_comments(statement);
     if !statement.trim_start().starts_with('@') {

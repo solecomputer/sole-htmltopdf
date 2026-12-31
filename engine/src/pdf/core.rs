@@ -59,7 +59,7 @@ fn show_text(
         content.show(Str(&crate::encoding::to_winansi(first.text)));
     } else {
         content.next_line(x.get(), y.get());
-        reader.show(content, segments, face.resource_name(), font_size.get());
+        reader.show(content, segments, face, font_size.get());
     }
     content.end_text();
     content.restore_state();
@@ -127,6 +127,7 @@ struct PageObject {
     tree_id: Ref,
     size: (f32, f32),
     annotations: Vec<Ref>,
+    shadings: std::collections::BTreeMap<Vec<u8>, Ref>,
 }
 
 fn write_page_object(
@@ -157,6 +158,12 @@ fn write_page_object(
         fonts.pair(Name(&resource), id);
     }
     fonts.finish();
+    if !ids.shadings.is_empty() {
+        let mut shadings = resources.shadings();
+        for (name, id) in ids.shadings {
+            shadings.pair(Name(&name), id);
+        }
+    }
 
     if !on_this_page.is_empty() {
         let mut xobjects = resources.x_objects();
@@ -237,10 +244,21 @@ fn clipped_to(sheet: (f32, f32)) -> Content {
     content
 }
 
-fn note_unshown((count, first): &mut (usize, Option<char>), segments: &[Segment<'_>]) {
+fn note_unshown(
+    style: crate::contracts::FallbackStyle,
+    reader: &ReaderFonts,
+    (count, first): &mut (usize, Option<char>),
+    segments: &[Segment<'_>],
+) {
     for segment in segments.iter().filter(|s| s.lane != Lane::Base) {
-        *count = count.saturating_add(segment.text.chars().count());
-        *first = first.or(segment.text.chars().next());
+        for character in segment
+            .text
+            .chars()
+            .filter(|c| reader.embedded_code(style, *c).is_none())
+        {
+            *count = count.saturating_add(1);
+            first.get_or_insert(character);
+        }
     }
 }
 
@@ -294,7 +312,7 @@ fn page_content(
                     let segments = reader_text::segments(&text);
 
                     if !continued {
-                        note_unshown(&mut lacking, &segments);
+                        note_unshown(face.into(), font_objects.reader(), &mut lacking, &segments);
                     }
                     show_text(
                         &mut content,
@@ -324,6 +342,28 @@ fn page_content(
             } => {
                 let paint = colour::select(colour, output_colours);
                 fill_rect(&mut content, x, y, width, height, paint);
+            }
+            DisplayItem::RadialFill {
+                outline,
+                centre,
+                radii,
+                start,
+                end,
+            } => {
+                content.save_state();
+                super::rounded::path(&mut content, &outline);
+                content.clip_nonzero();
+                content.end_path();
+                content.transform([
+                    radii.0.get(),
+                    0.0,
+                    0.0,
+                    radii.1.get(),
+                    centre.0.get(),
+                    centre.1.get(),
+                ]);
+                content.shading(Name(&colour::shading_name(start, end)));
+                content.restore_state();
             }
             DisplayItem::RoundedFill { outline, colour } => {
                 let paint = colour::select(colour, output_colours);
@@ -597,8 +637,29 @@ fn allocate_packet<'a>(
     })
 }
 
+fn page_images<'a>(
+    image_ids: &'a [NamedImage],
+    items: &[DisplayItem],
+    assets: &crate::contracts::Assets,
+) -> Vec<&'a NamedImage> {
+    image_ids
+        .iter()
+        .filter(|(asset, ..)| {
+            items.iter().any(
+                |item| matches!(item, DisplayItem::Image { asset: drawn, .. } if drawn == asset),
+            )
+        })
+        .filter(|(asset, ..)| {
+            assets
+                .get(crate::contracts::AssetId::from_index(*asset))
+                .is_some()
+        })
+        .collect()
+}
+
 fn emit_packet(
     pdf: &mut Pdf,
+    alloc: &mut Ref,
     allocated: AllocatedPacket<'_>,
     tree_id: Ref,
     output_colours: OutputColours,
@@ -647,21 +708,10 @@ fn emit_packet(
 
     let page_refs: Vec<Ref> = page_ids.iter().map(|(page_id, _, _)| *page_id).collect();
     for (page, (page_id, content_id, annotation_ids)) in list.pages.into_iter().zip(page_ids) {
-        let on_this_page: Vec<&NamedImage> = image_ids
-            .iter()
-            .filter(|(asset, ..)| {
-                page.items.iter().any(|item| {
-                    matches!(item, DisplayItem::Image { asset: drawn, .. } if drawn == asset)
-                })
-            })
-            .filter(|(asset, ..)| {
-                assets
-                    .get(crate::contracts::AssetId::from_index(*asset))
-                    .is_some()
-            })
-            .collect();
+        let on_this_page = page_images(&image_ids, &page.items, assets);
         let states_here = states_on_page(&states, &page.items, assets);
 
+        let shadings = colour::shadings(pdf, alloc, &page.items, output_colours);
         write_page_object(
             pdf,
             PageObject {
@@ -671,6 +721,7 @@ fn emit_packet(
                 size: (width, height),
 
                 annotations: annotation_ids.clone(),
+                shadings,
             },
             &fonts,
             &on_this_page,
@@ -783,7 +834,7 @@ pub(crate) fn write_documents(
     tree.finish();
     let documents = allocated
         .into_iter()
-        .map(|packet| emit_packet(&mut pdf, packet, tree_id, output_policy.colours))
+        .map(|packet| emit_packet(&mut pdf, &mut alloc, packet, tree_id, output_policy.colours))
         .collect::<Result<Vec<_>, Error>>()?;
     if let Some(outline) = outline_id {
         write_outline(&mut pdf, outline, &outline_roots)?;

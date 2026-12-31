@@ -132,7 +132,9 @@ struct PendingMark {
 impl Band {
     pub fn of(surface: crate::contracts::Surface, left: f32, width: f32) -> Result<Self, Error> {
         match surface {
-            crate::contracts::Surface::Canvas => Ok(Self::Canvas),
+            crate::contracts::Surface::Canvas | crate::contracts::Surface::Radial(_) => {
+                Ok(Self::Canvas)
+            }
             crate::contracts::Surface::Colour(colour) => Ok(Self::Painted {
                 colour,
                 left: Length::try_new(left, "a band's left edge")?,

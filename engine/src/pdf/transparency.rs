@@ -23,6 +23,7 @@ fn faded(item: &DisplayItem, assets: &crate::contracts::Assets) -> Vec<Opacity> 
         | DisplayItem::Vector { .. }
         | DisplayItem::Text { .. }
         | DisplayItem::Rect { .. }
+        | DisplayItem::RadialFill { .. }
         | DisplayItem::RoundedFill { .. }
         | DisplayItem::RoundedRing { .. }
         | DisplayItem::Ring { .. }

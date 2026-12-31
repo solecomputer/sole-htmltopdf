@@ -88,7 +88,34 @@ fn push_fill(
             rounded.insert(round.id());
             round.radii()
         });
+    let (colour, radial) = match fill.paint() {
+        crate::layout::FillPaint::Solid(colour) => (colour, None),
+        crate::layout::FillPaint::Radial(image, border) => {
+            if fill.width().get() <= border.horizontal() || fill.height().get() <= border.vertical()
+            {
+                return Ok(());
+            }
+            let position = crate::contracts::PlacedRadial {
+                image,
+                x: Length::try_new(border.left.used_width(), "gradient left inset")?,
+                y: Length::try_new(
+                    box_top - piece_top + border.top.used_width(),
+                    "gradient top inset",
+                )?,
+                width: Length::try_new(
+                    (fill.width().get() - border.horizontal()).max(0.0),
+                    "gradient width",
+                )?,
+                height: Length::try_new(
+                    (fill.height().get() - border.vertical()).max(0.0),
+                    "gradient height",
+                )?,
+            };
+            (image.end, Some(position))
+        }
+    };
     out.push(crate::contracts::PlacedFill {
+        radial,
         rect: PlacedRect {
             x: fill.left(),
             y: Length::try_new(
@@ -97,7 +124,7 @@ fn push_fill(
             )?,
             width: fill.width(),
             height: Length::try_new(piece_bottom - piece_top, "a backdrop piece's height")?,
-            colour: fill.colour(),
+            colour,
         },
         radii,
     });
