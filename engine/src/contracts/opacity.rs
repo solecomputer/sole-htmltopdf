@@ -118,13 +118,11 @@ impl super::BorderEdges {
 }
 
 impl super::ComputedStyle {
-    #[must_use]
-    pub(crate) fn drawn_under_fade(mut self) -> Self {
+    pub(crate) fn apply_fade(&mut self) {
         self.colour = self.fade.ink(self.colour);
         self.border = self.border.faded(self.fade);
         self.column_rule = self.column_rule.map(|rule| rule.faded(self.fade));
         self.outline = self.outline.map(|outline| outline.faded(self.fade));
         self.surface = self.drawn_surface;
-        self
     }
 }

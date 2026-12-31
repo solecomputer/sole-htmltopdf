@@ -377,3 +377,31 @@ fn face(raw: &str, widths: BoxWidthRules) -> Option<Declared> {
     }
     parse_one(&format!("font-family: {value}"), widths)
 }
+
+pub(super) fn honoured_hint(node: &std::rc::Rc<Node>, name: &str) -> bool {
+    node.attr(name).is_none_or(|raw| parse_hint(&raw).is_some())
+}
+
+fn parse_hint(raw: &str) -> Option<f32> {
+    let digits = raw.trim();
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+
+    digits.parse::<u16>().ok().map(f32::from)
+}
+
+pub(super) fn read_image_request(
+    node: &crate::dom::Node,
+) -> Option<crate::contracts::ImageRequest> {
+    if node.tag().is_none_or(|tag| tag != "img") {
+        return None;
+    }
+    let hint = |name: &str| -> Option<f32> { parse_hint(&node.attr(name)?) };
+    Some(crate::contracts::ImageRequest {
+        source: node.attr("src").unwrap_or_default(),
+        alt: node.attr("alt"),
+        width: hint("width"),
+        height: hint("height"),
+    })
+}

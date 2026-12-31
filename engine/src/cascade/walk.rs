@@ -11,6 +11,12 @@ struct FlowParent {
     columns: bool,
 }
 
+struct Pending {
+    node: StyledNode,
+    basis: ComputedStyle,
+    flow: Option<FlowParent>,
+}
+
 pub(super) struct Walk<'a> {
     pub(super) rules: &'a [css::Rule],
     pub(super) diagnostics: &'a mut Diagnostics,
@@ -65,16 +71,48 @@ impl<'a> Walk<'a> {
         }
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one initial-value list followed by one cascade; the list is a line per property"
-    )]
     pub(super) fn style_node(
         &mut self,
         node: &std::rc::Rc<Node>,
         inherited: &ComputedStyle,
         active_link: Option<crate::contracts::LinkTarget>,
     ) -> Option<StyledNode> {
+        self.descend(node, inherited, active_link)
+            .map(|pending| pending.node)
+    }
+
+    fn descend(
+        &mut self,
+        node: &std::rc::Rc<Node>,
+        inherited: &ComputedStyle,
+        active_link: Option<crate::contracts::LinkTarget>,
+    ) -> Option<Box<Pending>> {
+        let mut pending = self.prepare(node, inherited, active_link)?;
+        if pending.node.graphic.is_none() {
+            let outer = self.inside_svg;
+            self.inside_svg = outer || node.tag() == Some("svg");
+            let previous = self.inline_flow;
+            self.inline_flow = pending.flow;
+            pending.node.children =
+                self.style_children(node, &pending.basis, pending.node.link.as_ref());
+            self.inline_flow = previous;
+            self.inside_svg = outer;
+        }
+        self.fade(&mut pending.node.style);
+        Some(pending)
+    }
+
+    #[inline(never)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one initial-value list followed by one cascade; the list is a line per property"
+    )]
+    fn prepare(
+        &mut self,
+        node: &std::rc::Rc<Node>,
+        inherited: &ComputedStyle,
+        active_link: Option<crate::contracts::LinkTarget>,
+    ) -> Option<Box<Pending>> {
         let mut style = ComputedStyle {
             font_size: inherited.font_size,
 
@@ -501,7 +539,7 @@ impl<'a> Walk<'a> {
 
         let link = self.admitted_link(node, active_link);
 
-        let image = read_image_request(node);
+        let image = hints::read_image_request(node);
 
         let graphic = self.drawn_svg(node, style.colour);
         report_markup_not_drawn(
@@ -559,56 +597,50 @@ impl<'a> Walk<'a> {
         if !self.in_generated {
             self.apply_counters(&style.counters);
         }
-        let children = if graphic.is_some() {
-            Vec::new()
-        } else {
-            let outer = self.inside_svg;
-            self.inside_svg = outer || node.tag() == Some("svg");
-            let basis = super::contents::basis(&style, inherited, display_state);
+        let basis = super::contents::basis(&style, inherited, display_state);
 
-            let previous = self.inline_flow;
-            self.inline_flow = (style.display == crate::contracts::Display::Inline
-                && !is_picture
-                && node.tag() != Some("br"))
-            .then_some(flow);
-            let children = self.style_children(node, &basis, link.as_ref());
-            self.inline_flow = previous;
-            self.inside_svg = outer;
-            children
-        };
+        let flow = (style.display == crate::contracts::Display::Inline
+            && !is_picture
+            && node.tag() != Some("br"))
+        .then_some(flow);
         let anchor = self
             .fragment_table
             .anchor_of(crate::fragments::ElementKey::new(
                 std::rc::Rc::as_ptr(node).addr(),
             ));
 
-        let style = if style.fade.is_identity() {
-            style
-        } else {
+        Some(Box::new(Pending {
+            basis,
+            flow,
+            node: StyledNode {
+                tag,
+                text,
+                style,
+                image,
+                graphic,
+                link,
+                anchor,
+                span,
+                contents: matches!(display_state, SpecifiedDisplay::Contents),
+                children: Vec::new(),
+            },
+        }))
+    }
+
+    #[inline(never)]
+    fn fade(&mut self, style: &mut ComputedStyle) {
+        if !style.fade.is_identity() {
             self.diagnostics.translated.record(
                 "opacity: colours are blended with what is behind the element, so overlapping parts of one faded element do not show through each other",
             );
             let declared = style.surface;
             let in_band = self.in_band();
-            let mut faded = style.drawn_under_fade();
+            style.apply_fade();
 
             if in_band {
-                faded.surface = declared;
+                style.surface = declared;
             }
-            faded
-        };
-        Some(StyledNode {
-            tag,
-            text,
-            style,
-            image,
-            graphic,
-            link,
-            anchor,
-            span,
-            contents: matches!(display_state, SpecifiedDisplay::Contents),
-            children,
-        })
+        }
     }
 
     fn outline_of(
@@ -905,23 +937,39 @@ impl<'a> Walk<'a> {
         link: Option<&crate::contracts::LinkTarget>,
     ) -> Vec<StyledNode> {
         let mark = self.counters.enter();
-        let before = self.generated(node, crate::selector::PseudoElement::Before, style, link);
-        let mut styled: Vec<StyledNode> = before.into_iter().collect();
-        styled.extend(
-            node.children
-                .borrow()
-                .iter()
-                .filter(|child| !child.tag().is_some_and(|tag| NON_RENDERED.contains(&tag)))
-                .filter_map(|child| self.style_node(child, style, link.cloned()))
-                .flat_map(super::small_caps::split),
+        let mut styled = Vec::new();
+        self.pseudo(
+            node,
+            crate::selector::PseudoElement::Before,
+            style,
+            link,
+            &mut styled,
         );
-        styled.extend(self.generated(node, crate::selector::PseudoElement::After, style, link));
+        for child in node.children.borrow().iter() {
+            if !child.tag().is_some_and(|tag| NON_RENDERED.contains(&tag))
+                && let Some(pending) = self.descend(child, style, link.cloned())
+            {
+                Self::append_child(&mut styled, pending);
+            }
+        }
+        self.pseudo(
+            node,
+            crate::selector::PseudoElement::After,
+            style,
+            link,
+            &mut styled,
+        );
         self.counters.leave(mark);
 
         styled
             .into_iter()
             .flat_map(super::contents::replaced)
             .collect()
+    }
+
+    #[inline(never)]
+    fn append_child(styled: &mut Vec<StyledNode>, pending: Box<Pending>) {
+        styled.extend(super::small_caps::split(pending.node));
     }
 
     fn admitted_link(
@@ -1024,7 +1072,7 @@ fn report_unimplemented_attributes(
     diagnostics: &mut Diagnostics,
 ) {
     for name in UNIMPLEMENTED_ATTRIBUTES {
-        if is_image && matches!(*name, "width" | "height") && honoured_hint(node, name) {
+        if is_image && matches!(*name, "width" | "height") && hints::honoured_hint(node, name) {
             continue;
         }
 
@@ -1122,32 +1170,6 @@ fn read_span(
             crate::contracts::ColumnSpan::clamped(max)
         }
     }
-}
-
-fn honoured_hint(node: &std::rc::Rc<Node>, name: &str) -> bool {
-    node.attr(name).is_none_or(|raw| parse_hint(&raw).is_some())
-}
-
-fn parse_hint(raw: &str) -> Option<f32> {
-    let digits = raw.trim();
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-
-    digits.parse::<u16>().ok().map(f32::from)
-}
-
-fn read_image_request(node: &crate::dom::Node) -> Option<crate::contracts::ImageRequest> {
-    if node.tag().is_none_or(|tag| tag != "img") {
-        return None;
-    }
-    let hint = |name: &str| -> Option<f32> { parse_hint(&node.attr(name)?) };
-    Some(crate::contracts::ImageRequest {
-        source: node.attr("src").unwrap_or_default(),
-        alt: node.attr("alt"),
-        width: hint("width"),
-        height: hint("height"),
-    })
 }
 
 fn paired_refusal(what: &str, declared_foreground: bool) -> String {

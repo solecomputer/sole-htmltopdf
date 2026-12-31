@@ -90,6 +90,9 @@ fn parse_inner(
     };
 
     let poison = Rc::new(Cell::new(None));
+
+    #[cfg(target_arch = "wasm32")]
+    let max_depth = max_depth.min(crate::contracts::DEFAULT_MAX_DEPTH);
     let sink = Sink::new(
         Limits {
             max_nodes,

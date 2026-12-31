@@ -22,7 +22,19 @@ pub(super) fn defers(declarations: &[&super::Declared], named: impl Fn(&str) -> 
 }
 
 impl Walk<'_> {
-    pub(super) fn generated(
+    #[inline(never)]
+    pub(super) fn pseudo(
+        &mut self,
+        node: &std::rc::Rc<Node>,
+        which: crate::selector::PseudoElement,
+        style: &ComputedStyle,
+        link: Option<&crate::contracts::LinkTarget>,
+        styled: &mut Vec<StyledNode>,
+    ) {
+        styled.extend(self.generated(node, which, style, link));
+    }
+
+    fn generated(
         &mut self,
         origin: &std::rc::Rc<Node>,
         which: PseudoElement,

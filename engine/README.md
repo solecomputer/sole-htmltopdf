@@ -9,12 +9,12 @@ input, resources, and output in your own host. Modern rendering is the default;
 select `RenderMode::Wkhtmltopdf0126(Bundle::wkhtmltopdf_0_12_6())` for the
 compatibility profile.
 
-This README describes version 0.0.6. The additive `render_documents` route was
-introduced after 0.0.1; the dependency example below targets 0.0.6.
+This README describes version 0.0.7. The additive `render_documents` route was
+introduced after 0.0.1; the dependency example below targets 0.0.7.
 
 ```toml
 [dependencies]
-sole-htmltopdf-engine = "0.0.6"
+sole-htmltopdf-engine = "0.0.7"
 ```
 
 ```rust
@@ -43,3 +43,11 @@ resources are supplied directly. It does not execute JavaScript.
 
 Licensed under either MIT or Apache-2.0, at your option. See `LICENSE-MIT`,
 `LICENSE-APACHE`, and `THIRD-PARTY-NOTICES.md`.
+
+## Nesting in WebAssembly
+
+In release builds for wasm32, the maximum DOM depth is 128 in both
+rendering modes. The count includes implied elements and text nodes.
+You can lower this limit with `RenderOptions::max_depth`. Higher settings
+still use 128 on wasm32. Deeper documents return `Error::DocumentTooComplex`
+with the nesting depth diagnostic. Native builds still default to 512.

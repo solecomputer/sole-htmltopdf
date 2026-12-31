@@ -314,7 +314,11 @@ pub const DEFAULT_MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 
 pub const DEFAULT_MAX_NODES: usize = 2_000_000;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_MAX_DEPTH: usize = 512;
+
+#[cfg(target_arch = "wasm32")]
+pub const DEFAULT_MAX_DEPTH: usize = 128;
 
 impl RenderOptions {
     #[must_use]
